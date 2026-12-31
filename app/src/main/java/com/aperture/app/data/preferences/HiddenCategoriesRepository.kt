@@ -65,6 +65,11 @@ class HiddenCategoriesRepository @Inject constructor(
     suspend fun getCurrentHiddenKeys(): Set<String> =
         getCurrentHiddenList().map { normalize(it) }.toSet()
 
+    suspend fun getHiddenListForProfile(profileKey: String): List<String> {
+        val prefKey = keyFor(profileKey)
+        return decode(context.hiddenCategoriesStore.data.first()[prefKey])
+    }
+
     suspend fun hideCategory(title: String) {
         val clean = title.trim()
         if (clean.isEmpty()) return

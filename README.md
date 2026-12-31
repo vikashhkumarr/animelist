@@ -35,7 +35,7 @@
 - **Manga &amp; novel readers:** Manifest-driven chapters, page prefetch and retry tiles, saved reading progress, and customizable novel text view.
 - **Library &amp; offline:** Watchlist, Favorites, Continue Watching, History, offline downloads in `Downloads/Animelist/<Title>/`, and one-file JSON backup &amp; restore.
 - **Adaptive design:** Single-handed phone UI, widescreen tablet layout, and 10-foot Android TV / Google TV experience with side `NavigationRail`, crisp focus rings, and a Home QR shortcut.
-- **Customization &amp; sync:** Material 3 Expressive, Liquid Glass, or Classic styles; Dynamic, Google Default, Gray, and Black/AMOLED themes; optional Animelist account (email + password) with up to **6 watch profiles** (including Kids Profile), plus built-in two-way sync and discovery for **MDBList**, **SIMKL** (PKCE &amp; TV PIN code), and **Trakt.tv (Beta)**.
+- **Customization &amp; sync:** Material 3 Expressive, Liquid Glass, or Classic styles; Dynamic, Google Default, Gray, and Black/AMOLED themes; Animelist account (email + password, sign-in required) with up to **6 watch profiles** (including Kids Profile), plus built-in two-way sync and discovery for **MDBList**, **SIMKL** (PKCE &amp; TV PIN code), and **Trakt.tv (Beta)**.
 - **Safety &amp; diagnostics:** Built-in 18+ content filter (plus `-PsafeOnly=true` safe-only builds), tracker blocking, in-app update checker, and rotating diagnostic logs in `Settings → Diagnostics`.
 
 </details>
@@ -49,7 +49,7 @@
 
 ### Sync &amp; Tracker Integrations
 
-All three tracker integrations are grouped under **Settings → Accounts &amp; sync** alongside your optional Animelist account. Connecting an account automatically syncs your **Watch History**, **Now Watching**, **Watch Later**, **Liked / Favorites**, and **Lists** — and **Sync everything to all apps** transfers your full merged on-device library across every connected service.
+All three tracker integrations are grouped under **Settings → Accounts &amp; sync** alongside your Animelist account. Connecting an account automatically syncs your **Watch History**, **Now Watching**, **Watch Later**, **Liked / Favorites**, and **Lists** — and **Sync everything to all apps** transfers your full merged on-device library across every connected service.
 
 | Service | Status | Sign-In | What Syncs &amp; Loads |
 | :--- | :--- | :--- | :--- |
@@ -72,14 +72,14 @@ APK release coming soon. Until the first release is published, build from source
 
 Animelist does not host any copyrighted media. Streams and reading sources come from addons you choose to install and enable.
 
-> **Current status:** Animelist account sign-in (email + password) and cloud sync run on the maintainer's Cloudflare backend. The app also works fully without an account. Tracker integrations (Trakt, SIMKL, MDBList, AniList) are optional and may need your own client IDs.
+> **Current status:** Animelist account sign-in (email + password) and cloud sync run on the maintainer's Cloudflare backend. An Animelist account is required to use the app: it opens to the login page, and Home is available after sign-in. Tracker integrations (Trakt, SIMKL, MDBList, AniList) are optional and may need your own client IDs.
 
 ### Privacy
 
-Works locally with no login required. No ads, no trackers. Read the [full Privacy Policy](PRIVACY.md).
+An Animelist account is required to use the app. No ads, no trackers. Read the [full Privacy Policy](PRIVACY.md).
 
 - **Local-first storage:** Library, watch progress, downloads, and addon settings live on your device in Room and DataStore.
-- **Animelist Sync (Optional):** Sign in only if you want multi-device sync and up to 6 profiles; each account can only access its own data.
+- **Animelist Account (Required):** Sign-in is required to use the app; your account provides multi-device sync and up to 6 profiles, and each account can only access its own data.
 - **External Trackers (Optional):** Connect **MDBList**, **SIMKL**, or **Trakt.tv (Beta)** using OAuth 2.0 PKCE / device PIN flows with no embedded client secrets.
 - **Tracker blocking:** Built-in host blocker filters known ad and tracker domains from addon requests and embedded streams.
 - **No media permissions spam:** Uses Android's zero-permission Photo Picker for profile avatars and Storage Access Framework for backups and addon imports.
@@ -97,7 +97,7 @@ Animelist uses Trakt but is not endorsed or certified by Trakt.
 
 <details>
 <summary><strong>Do I need an account to use Animelist?</strong></summary>
-No. Home, Search, Library, Downloads, Readers, and Playback work completely without signing in. Animelist account, MDBList, SIMKL, and Trakt.tv (Beta) are strictly optional.
+Yes. Animelist opens to the login page and Home, Search, Library, Downloads, Readers, and Playback are available after sign-in. MDBList, SIMKL, and Trakt.tv (Beta) integrations remain optional.
 </details>
 
 <details>

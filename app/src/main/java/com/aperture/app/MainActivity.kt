@@ -58,6 +58,7 @@ import com.aperture.app.domain.model.SkipSegment
 import com.aperture.app.domain.model.SkipSegmentType
 import com.aperture.app.domain.model.StreamSource
 import com.aperture.app.domain.model.SubtitleTrack
+import com.aperture.app.ui.screens.auth.LoginGateScreen
 import com.aperture.app.ui.screens.details.PlaybackLaunchPayload
 import com.aperture.app.ui.components.ApertureBrandMark
 import com.aperture.app.ui.components.ApertureLoadingIndicator
@@ -128,8 +129,16 @@ class MainActivity : ComponentActivity() {
     private val requestedTab = mutableStateOf<TopDestination?>(null)
     private val pendingDebugPlayerLaunch = mutableStateOf(false)
 
+    // Deep links received while signed out are held until login succeeds;
+    // the login gate is compulsory, so nothing runs behind it.
+    private var pendingSignedOutIntent: Intent? = null
+
     private fun handleLink(intent: Intent?) {
         val data = intent?.data ?: return
+        if (!accountRepository.sessionState.value.signedIn) {
+            pendingSignedOutIntent = intent
+            return
+        }
         if (BuildConfig.DEBUG && data.scheme == "aperture" && data.host == "debug-play") {
             val url = data.getQueryParameter("url").orEmpty().trim()
             if (url.isNotBlank()) {
@@ -380,6 +389,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Process any deep link that arrived while the login gate was up.
+            LaunchedEffect(accountSession.signedIn) {
+                if (accountSession.signedIn) {
+                    pendingSignedOutIntent?.let { pending ->
+                        pendingSignedOutIntent = null
+                        handleLink(pending)
+                    }
+                }
+            }
+
             val uiStyle = ApertureUiStyle.fromKey(prefs.uiStyle)
             val expressiveColorTheme = ExpressiveColorTheme.fromKey(prefs.expressiveColorTheme)
             ApertureTheme(
@@ -419,6 +438,22 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
+                    } else if (!accountSession.signedIn) {
+                        // Login is compulsory: no home, no skip/guest entry
+                        // until a valid Animelist session exists.
+                        LoginGateScreen(
+                            session = accountSession,
+                            onLoginClick = { email, password ->
+                                lifecycleScope.launch {
+                                    accountRepository.signInWithEmail(email, password)
+                                }
+                            },
+                            onRegisterClick = { email, password, displayName ->
+                                lifecycleScope.launch {
+                                    accountRepository.registerWithEmail(email, password, displayName)
+                                }
+                            },
+                        )
                     } else {
                         Box(modifier = Modifier.fillMaxSize()) {
                             TitleActionsHost {

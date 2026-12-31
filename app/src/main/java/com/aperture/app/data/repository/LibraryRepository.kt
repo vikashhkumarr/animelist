@@ -298,4 +298,10 @@ class LibraryRepository @Inject constructor(
         watchProgressDao.clearAllForProfile(profileKey)
         recentSearchDao.clearAllForProfile(profileKey)
     }
+
+    /** Clears library + progress only (recent searches are kept). */
+    suspend fun clearLibraryAndProgressForProfile(profileKey: String) {
+        libraryDao.clearAllForProfile(profileKey)
+        watchProgressDao.clearAllForProfile(profileKey)
+    }
 }

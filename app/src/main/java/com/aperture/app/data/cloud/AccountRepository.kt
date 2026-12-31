@@ -37,8 +37,11 @@ import javax.inject.Singleton
  * implementation; public interface and local per-profile partitions are the
  * same, so UI/ViewModels are unchanged apart from the email/password form.
  *
- * Signed out, the app works fully offline on the "local" partition exactly as
- * before. Sync is full-state: GET /sync on sign-in/restore, PUT /sync after
+ * Login is compulsory (no guest mode): signed out, only the login gate is
+ * reachable. Any pre-login data on the "local" partition is merged into the
+ * account's active profile on first sign-in/restore (newer item wins) and
+ * synced up; the local partition is cleared only after that sync succeeds.
+ * Sync is full-state: GET /sync on sign-in/restore, PUT /sync after
  * profile/library/progress changes (debounced for mutation events).
  */
 @Singleton
@@ -116,7 +119,7 @@ class AccountRepository @Inject constructor(
                 val activeId = _sessionState.value.activeProfileId
                 if (activeId.isNotBlank()) {
                     activeProfileStore.setCloudProfile(fresh.uid, activeId)
-                    syncProfile(fresh.uid, activeId)
+                    mergeLocalDataAndSync(fresh.uid, activeId)
                 }
             } catch (e: AnimelistApiException) {
                 if (e.status == 401) {
@@ -246,27 +249,37 @@ class AccountRepository @Inject constructor(
             )
             session = stored
             sessionStore.save(stored)
+            // Pull first (guard: never push before GET /sync), merge any
+            // pre-login local data, then open the gate. A sync failure does
+            // not undo a successful sign-in; it is surfaced as a warning and
+            // the next sync retries (local data is kept until sync succeeds).
+            var syncWarning: String? = null
+            try {
+                refreshFromServer()
+                ensureDefaultProfile(stored.displayName)
+                val activeId = _sessionState.value.activeProfileId
+                if (activeId.isNotBlank()) {
+                    activeProfileStore.setCloudProfile(uid, activeId)
+                    val syncResult = mergeLocalDataAndSync(uid, activeId)
+                    if (syncResult.isFailure) {
+                        syncWarning = syncResult.exceptionOrNull()?.message
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Initial sync after sign-in failed", e)
+                syncWarning = friendlyErrorMessage(e, "Signed in, but sync failed. It will retry.")
+            }
             _sessionState.update {
                 it.copy(
                     signedIn = true,
                     uid = uid,
                     displayName = stored.displayName,
                     email = stored.email,
-                    errorMessage = null,
-                )
-            }
-            refreshFromServer()
-            ensureDefaultProfile(stored.displayName)
-            val activeId = _sessionState.value.activeProfileId
-            if (activeId.isNotBlank()) {
-                activeProfileStore.setCloudProfile(uid, activeId)
-                syncProfile(uid, activeId)
-            }
-            _sessionState.update {
-                it.copy(
                     busy = false,
                     statusMessage = "Signed in as ${stored.displayName}",
-                    errorMessage = null,
+                    errorMessage = syncWarning,
                 )
             }
             Result.success(Unit)
@@ -692,6 +705,57 @@ class AccountRepository @Inject constructor(
         if (!remoteLoaded) throw IllegalStateException("Sync not loaded yet. Please try again.")
         val stored = session ?: throw IllegalStateException("Not signed in")
         api.putSync(stored.token, buildSyncPayloadLocked())
+    }
+
+    /**
+     * Merge pre-login ("local" partition) library/progress/hidden categories
+     * into the account's active profile, sync, and only then clear the local
+     * partition so merged items are not resurrected on the next launch.
+     * If sync fails the local data is kept untouched for a later retry.
+     */
+    private suspend fun mergeLocalDataAndSync(uid: String, profileId: String): Result<String> {
+        mergeLocalPartitionInto(uid, profileId)
+        val result = syncProfile(uid, profileId)
+        if (result.isSuccess) {
+            libraryRepository.clearLibraryAndProgressForProfile(
+                ActiveProfileStore.LOCAL_PROFILE_KEY,
+            )
+            hiddenCategoriesRepository.clearForProfile(ActiveProfileStore.LOCAL_PROFILE_KEY)
+            readingProgressRepository.clearForProfile(ActiveProfileStore.LOCAL_PROFILE_KEY)
+        }
+        return result
+    }
+
+    private suspend fun mergeLocalPartitionInto(uid: String, profileId: String) {
+        val localKey = ActiveProfileStore.LOCAL_PROFILE_KEY
+        val cloudKey = ActiveProfileStore.cloudKey(uid, profileId)
+        // upsertCloud* keeps the newer item (addedAtMs / lastWatchedAtMs).
+        libraryRepository.getAllLibraryItemsForProfile(localKey).forEach { item ->
+            libraryRepository.upsertCloudLibraryItem(cloudKey, item)
+        }
+        libraryRepository.getAllWatchHistoryForProfile(localKey).forEach { item ->
+            libraryRepository.upsertCloudProgress(cloudKey, item)
+        }
+        val localHidden = hiddenCategoriesRepository.getHiddenListForProfile(localKey)
+        if (localHidden.isNotEmpty()) {
+            val remote = remoteProfiles[profileId]
+            val merged = ((remote?.profile?.hiddenCategories ?: emptyList()) + localHidden)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it.length <= 100 }
+                .distinctBy { HiddenCategoriesRepository.normalize(it) }
+                .take(HiddenCategoriesRepository.MAX_HIDDEN)
+            if (remote != null) {
+                remote.profile = remote.profile.copy(hiddenCategories = merged)
+            }
+            hiddenCategoriesRepository.replaceForProfile(cloudKey, merged)
+            _sessionState.update { current ->
+                current.copy(
+                    profiles = current.profiles.map {
+                        if (it.id == profileId) it.copy(hiddenCategories = merged) else it
+                    },
+                )
+            }
+        }
     }
 
     /** Merge local partition with cached remote state (newer timestamp wins), then push. */

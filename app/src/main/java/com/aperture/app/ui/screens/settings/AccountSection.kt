@@ -876,7 +876,7 @@ private fun SignedOutAccountCard(
                     color = ApertureColors.TextPrimary,
                 )
                 Text(
-                    text = "Optional sign-in to keep separate watchlists, favorites, history, and profiles synced across devices.",
+                    text = "Sign in to keep separate watchlists, favorites, history, and profiles synced across devices.",
                     style = MaterialTheme.typography.bodySmall,
                     color = ApertureColors.TextTertiary,
                 )
@@ -1013,7 +1013,7 @@ private fun SignedOutAccountCard(
         }
 
         Text(
-            text = "Optional • Animelist works without an account on this device.",
+            text = "An Animelist account is required to use the app.",
             style = MaterialTheme.typography.labelSmall,
             color = ApertureColors.TextTertiary,
         )

@@ -6,13 +6,13 @@ Animelist (`com.vikash.animelist`) is an open-source (**GPL-3.0**) Android and A
 
 > **Trakt Notice:** Animelist uses Trakt but is not endorsed or certified by Trakt.
 
-Animelist is maintained by Vikas Kumar and is open source under the GPL-3.0 license. **Animelist account sign-in (email + password) and cloud sync** run on the maintainer's Cloudflare backend; section 3 describes how it works. The app also works fully without an account.
+Animelist is maintained by Vikas Kumar and is open source under the GPL-3.0 license. **Animelist account sign-in (email + password) and cloud sync** run on the maintainer's Cloudflare backend; section 3 describes how it works. An Animelist account is required to use the app.
 
 ---
 
 ## 1. Overview
 
-- **No account required:** You can use Animelist's player, readers, library, downloads, and addon browser without signing in to any service.
+- **Account required:** Animelist opens to the login page; the player, readers, library, downloads, and addon browser are available after signing in to your Animelist account.
 - **No ads, telemetry, or analytics:** Animelist does not embed advertising SDKs, behavioral tracking, analytics beacons, or crash-reporting trackers.
 - **No data selling or redistribution:** Animelist does not sell user data or redistribute third-party tracker catalogs or datasets.
 
