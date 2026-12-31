@@ -9,7 +9,12 @@
       <img src="https://shieldcn.dev/badge/Android-8.0%2B%20%7C%20TV-1c2128.svg?mode=dark&radius=8&font=geist&split=true&height=28&fontSize=13&labelColor=0d1117&labelTextColor=9ca3af&color=1c2128&valueColor=e5e7eb&logo=android&logoColor=34d399" alt="Android 8.0+ and TV" />
     </a>
   </p>
-  <p><sub>APK release coming soon — build from source below.</sub></p>
+  <p>
+    <a href="https://github.com/vikashhkumarr/animelist/releases/download/v1.0.1/animelist-v1.0.1.apk">
+      <img src="https://img.shields.io/badge/Download-APK_v1.0.1-2ea44f?style=for-the-badge&logo=android&logoColor=white" alt="Download Animelist APK v1.0.1" />
+    </a>
+  </p>
+  <p><sub>Latest release: <a href="https://github.com/vikashhkumarr/animelist/releases/latest">v1.0.1</a> · or build from source below.</sub></p>
 </div>
 
 <p align="center">
