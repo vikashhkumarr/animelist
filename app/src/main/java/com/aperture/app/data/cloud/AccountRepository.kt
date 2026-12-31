@@ -233,6 +233,51 @@ class AccountRepository @Inject constructor(
         api.register(email.trim(), password, displayName.trim().take(80))
     }
 
+    /** Generic response either way: never reveals whether the email exists. */
+    suspend fun requestPasswordReset(email: String): Result<Unit> {
+        _sessionState.update { it.copy(busy = true, errorMessage = null, statusMessage = null) }
+        return try {
+            val response = api.forgotPassword(email.trim())
+            val message = response.optString("message").ifBlank {
+                "If an account exists for that email, a password reset link has been sent."
+            }
+            _sessionState.update { it.copy(busy = false, statusMessage = message) }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            _sessionState.update { it.copy(busy = false) }
+            throw e
+        } catch (e: Exception) {
+            val message = friendlyErrorMessage(e, "Could not send reset link. Please try again.")
+            _sessionState.update { it.copy(busy = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
+        }
+    }
+
+    /** One-time token from email/deep link. Success revokes all sessions. */
+    suspend fun resetPasswordWithToken(token: String, newPassword: String): Result<Unit> {
+        _sessionState.update { it.copy(busy = true, errorMessage = null, statusMessage = null) }
+        return try {
+            val response = api.resetPassword(token, newPassword)
+            session = null
+            sessionStore.clear()
+            remoteLoaded = false
+            remoteProfiles.clear()
+            remoteAccount = null
+            val message = response.optString("message").ifBlank {
+                "Password updated. Sign in with your new password."
+            }
+            _sessionState.value = AccountSessionState(statusMessage = message)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            _sessionState.update { it.copy(busy = false) }
+            throw e
+        } catch (e: Exception) {
+            val message = friendlyErrorMessage(e, "Reset failed. Request a new link and try again.")
+            _sessionState.update { it.copy(busy = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
+        }
+    }
+
     private suspend fun authenticate(call: suspend () -> JSONObject): Result<Unit> {
         _sessionState.update { it.copy(busy = true, errorMessage = null, statusMessage = null) }
         return try {

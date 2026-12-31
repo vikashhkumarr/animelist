@@ -59,9 +59,17 @@ fun LoginGateScreen(
     session: AccountSessionState,
     onLoginClick: (email: String, password: String) -> Unit,
     onRegisterClick: (email: String, password: String, displayName: String) -> Unit,
+    onForgotPasswordClick: (email: String) -> Unit = {},
+    onResetPasswordClick: (token: String, newPassword: String) -> Unit = { _, _ -> },
+    initialResetToken: String? = null,
     modifier: Modifier = Modifier,
 ) {
-    var registerMode by remember { mutableStateOf(false) }
+    // mode: signin / register / forgot / reset (reset via animelist://reset link)
+    var mode by remember(initialResetToken) {
+        mutableStateOf(if (initialResetToken.isNullOrBlank()) "signin" else "reset")
+    }
+    val registerMode = mode == "register"
+    var confirmPassword by remember { mutableStateOf("") }
     var displayName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -94,10 +102,11 @@ fun LoginGateScreen(
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = if (registerMode) {
-                    "Create your account to start watching."
-                } else {
-                    "Sign in to continue to Animelist."
+                text = when (mode) {
+                    "register" -> "Create your account to start watching."
+                    "forgot" -> "Enter your account email and we will send a reset link."
+                    "reset" -> "Set a new password for your account."
+                    else -> "Sign in to continue to Animelist."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = ApertureColors.TextTertiary,
@@ -107,18 +116,18 @@ fun LoginGateScreen(
             Spacer(Modifier.height(6.dp))
 
             // Sign In / Create Account toggle
-            Row(
+            if (mode == "signin" || mode == "register") Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(ApertureColors.CharcoalElevated, RoundedCornerShape(14.dp))
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                listOf(false to "Sign In", true to "Create Account").forEach { (mode, label) ->
-                    val selected = registerMode == mode
+                listOf(false to "Sign In", true to "Create Account").forEach { (isRegister, label) ->
+                    val selected = registerMode == isRegister
                     Button(
                         onClick = {
-                            registerMode = mode
+                            mode = if (isRegister) "register" else "signin"
                             localError = null
                         },
                         enabled = !busy,
@@ -139,7 +148,7 @@ fun LoginGateScreen(
                             .weight(1f)
                             .defaultMinSize(minHeight = 44.dp)
                             .apertureFocusRing(shape = RoundedCornerShape(11.dp))
-                            .testTag(if (mode) "gate_register_tab" else "gate_sign_in_tab"),
+                            .testTag(if (isRegister) "gate_register_tab" else "gate_sign_in_tab"),
                     ) {
                         Text(label, fontWeight = FontWeight.SemiBold)
                     }
@@ -158,7 +167,7 @@ fun LoginGateScreen(
                         .testTag("gate_register_name_field"),
                 )
             }
-            OutlinedTextField(
+            if (mode != "reset") OutlinedTextField(
                 value = email,
                 onValueChange = { email = it },
                 label = { Text("Email") },
@@ -169,10 +178,10 @@ fun LoginGateScreen(
                     .fillMaxWidth()
                     .testTag("gate_login_email_field"),
             )
-            OutlinedTextField(
+            if (mode != "forgot") OutlinedTextField(
                 value = password,
                 onValueChange = { password = it },
-                label = { Text("Password") },
+                label = { Text(if (mode == "reset") "New password" else "Password") },
                 singleLine = true,
                 enabled = !busy,
                 visualTransformation = if (showPassword) {
@@ -202,6 +211,25 @@ fun LoginGateScreen(
                     .testTag("gate_login_password_field"),
             )
 
+            if (mode == "reset") {
+                OutlinedTextField(
+                    value = confirmPassword,
+                    onValueChange = { confirmPassword = it },
+                    label = { Text("Confirm new password") },
+                    singleLine = true,
+                    enabled = !busy,
+                    visualTransformation = if (showPassword) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gate_reset_confirm_field"),
+                )
+            }
+
             val shownError = localError ?: session.errorMessage
             if (!shownError.isNullOrBlank()) {
                 Text(
@@ -225,19 +253,23 @@ fun LoginGateScreen(
                 onClick = {
                     val cleanEmail = email.trim()
                     localError = when {
-                        !cleanEmail.contains("@") || !cleanEmail.contains(".") ->
+                        mode != "reset" &&
+                            (!cleanEmail.contains("@") || !cleanEmail.contains(".")) ->
                             "Enter a valid email address."
-                        password.length < 8 ->
+                        mode != "forgot" && password.length < 8 ->
                             "Password must be at least 8 characters."
+                        mode == "reset" && password != confirmPassword ->
+                            "New password and confirmation do not match."
                         registerMode && displayName.isBlank() ->
                             "Enter your name."
                         else -> null
                     }
                     if (localError == null) {
-                        if (registerMode) {
-                            onRegisterClick(cleanEmail, password, displayName.trim())
-                        } else {
-                            onLoginClick(cleanEmail, password)
+                        when (mode) {
+                            "register" -> onRegisterClick(cleanEmail, password, displayName.trim())
+                            "forgot" -> onForgotPasswordClick(cleanEmail)
+                            "reset" -> onResetPasswordClick(initialResetToken.orEmpty(), password)
+                            else -> onLoginClick(cleanEmail, password)
                         }
                     }
                 },
@@ -261,30 +293,47 @@ fun LoginGateScreen(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        if (registerMode) "Creating account..." else "Signing in...",
+                        when (mode) {
+                            "register" -> "Creating account..."
+                            "forgot" -> "Sending reset link..."
+                            "reset" -> "Setting new password..."
+                            else -> "Signing in..."
+                        },
                         fontWeight = FontWeight.SemiBold,
                     )
                 } else {
                     Text(
-                        if (registerMode) "Create Account" else "Sign In",
+                        when (mode) {
+                            "register" -> "Create Account"
+                            "forgot" -> "Send reset link"
+                            "reset" -> "Set new password"
+                            else -> "Sign In"
+                        },
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
 
+            if (mode == "signin") {
+                TextButton(
+                    onClick = { mode = "forgot"; localError = null },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().testTag("gate_forgot_password_link"),
+                ) { Text("Forgot password?") }
+            }
             TextButton(
                 onClick = {
-                    registerMode = !registerMode
+                    mode = if (mode == "signin") "register" else "signin"
                     localError = null
                 },
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    if (registerMode) {
-                        "Already have an account? Sign in"
-                    } else {
-                        "New to Animelist? Create account"
+                    when (mode) {
+                        "register" -> "Already have an account? Sign in"
+                        "forgot", "reset" -> "Back to sign in"
+                        else -> "New to Animelist? Create account"
                     },
                 )
             }

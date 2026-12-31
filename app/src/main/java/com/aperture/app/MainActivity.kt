@@ -133,8 +133,17 @@ class MainActivity : ComponentActivity() {
     // the login gate is compulsory, so nothing runs behind it.
     private var pendingSignedOutIntent: Intent? = null
 
+    // Password-reset deep link (animelist://reset?token=...): shown on the
+    // login gate even while signed out; cleared after a successful reset.
+    private val pendingResetToken = mutableStateOf<String?>(null)
+
     private fun handleLink(intent: Intent?) {
         val data = intent?.data ?: return
+        if (data.scheme == "animelist" && data.host == "reset") {
+            val token = data.getQueryParameter("token").orEmpty().trim()
+            if (token.isNotBlank()) pendingResetToken.value = token
+            return
+        }
         if (!accountRepository.sessionState.value.signedIn) {
             pendingSignedOutIntent = intent
             return
@@ -438,7 +447,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
-                    } else if (!accountSession.signedIn) {
+                    } else if (!accountSession.signedIn || pendingResetToken.value != null) {
                         // Login is compulsory: no home, no skip/guest entry
                         // until a valid Animelist session exists.
                         LoginGateScreen(
@@ -453,6 +462,19 @@ class MainActivity : ComponentActivity() {
                                     accountRepository.registerWithEmail(email, password, displayName)
                                 }
                             },
+                            onForgotPasswordClick = { email ->
+                                lifecycleScope.launch {
+                                    accountRepository.requestPasswordReset(email)
+                                }
+                            },
+                            onResetPasswordClick = { token, newPassword ->
+                                lifecycleScope.launch {
+                                    val result =
+                                        accountRepository.resetPasswordWithToken(token, newPassword)
+                                    if (result.isSuccess) pendingResetToken.value = null
+                                }
+                            },
+                            initialResetToken = pendingResetToken.value,
                         )
                     } else {
                         Box(modifier = Modifier.fillMaxSize()) {

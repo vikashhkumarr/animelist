@@ -145,6 +145,7 @@
                 <data android:scheme="animelist" android:host="addon" />
                 <data android:scheme="animelist" android:host="repo" />
                 <data android:scheme="animelist" android:host="open" />
+                <data android:scheme="animelist" android:host="reset" />
             </intent-filter>
             <!-- Deep link integration for CloudStream repo websites (cloudstreamrepo://) & Stremio addons (stremio://) -->
             <intent-filter>

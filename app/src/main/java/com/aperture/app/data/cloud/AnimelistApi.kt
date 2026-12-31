@@ -39,6 +39,13 @@ class AnimelistApi @Inject constructor() {
     suspend fun logout(token: String): JSONObject =
         call("POST", "/auth/logout", JSONObject(), token)
 
+    suspend fun forgotPassword(email: String): JSONObject =
+        call("POST", "/auth/forgot-password", JSONObject().put("email", email))
+
+    suspend fun resetPassword(token: String, newPassword: String): JSONObject =
+        call("POST", "/auth/reset-password", JSONObject()
+            .put("token", token).put("newPassword", newPassword))
+
     suspend fun me(token: String): JSONObject = call("GET", "/me", null, token)
 
     suspend fun deleteMe(token: String): JSONObject = call("DELETE", "/me", null, token)
