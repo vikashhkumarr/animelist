@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="assets/readme/animelist-logo.png" alt="Animelist logo" width="160" height="160" />
   <h1>Animelist</h1>
   <sub>An open-source media hub for Android phones, tablets, and Android TV.</sub>
   <br />
