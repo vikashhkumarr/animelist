@@ -13,10 +13,6 @@ import com.aperture.app.data.local.RecentSearchDao
 import com.aperture.app.data.local.WatchProgressDao
 import com.aperture.app.data.logging.AppLogger
 import com.aperture.app.data.network.TrackerBlockInterceptor
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -245,18 +241,4 @@ object AppModule {
     @Provides
     fun provideDownloadDao(db: ApertureDatabase): DownloadDao = db.downloadDao()
 
-    // Firebase is optional: without google-services.json (proof/rebrand builds
-    // before Vikas's own Firebase project) the default FirebaseApp is never
-    // initialized and Firebase.auth / getInstance() throw. Return null instead
-    // so the app opens without login; account/sync fail gracefully.
-    @Provides
-    @Singleton
-    fun provideFirebaseAuth(): FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()
-
-    @Provides
-    @Singleton
-    fun provideFirebaseFirestore(@ApplicationContext context: Context): FirebaseFirestore? =
-        runCatching {
-            FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
-        }.getOrNull()
 }

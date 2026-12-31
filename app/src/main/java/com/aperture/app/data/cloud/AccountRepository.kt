@@ -1,59 +1,51 @@
 package com.aperture.app.data.cloud
 
-import android.app.Activity
 import android.content.Context
-import android.content.ContextWrapper
 import android.util.Log
-import androidx.credentials.ClearCredentialStateRequest
-import androidx.credentials.CredentialManager
-import androidx.credentials.CustomCredential
-import androidx.credentials.GetCredentialRequest
-import androidx.credentials.exceptions.GetCredentialCancellationException
-import com.aperture.app.R
 import com.aperture.app.data.local.LibraryItemEntity
 import com.aperture.app.data.local.WatchProgressEntity
 import com.aperture.app.data.preferences.HiddenCategoriesRepository
 import com.aperture.app.data.preferences.ReadingProgressRepository
 import com.aperture.app.data.repository.LibraryRepository
 import com.aperture.app.data.repository.ProfileMutationEvent
-import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
-import com.google.firebase.auth.AuthCredential
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
-import com.google.firebase.auth.FirebaseAuthInvalidUserException
-import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
-import com.google.firebase.auth.FirebaseAuthUserCollisionException
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.firestore.DocumentReference
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.ListenerRegistration
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/**
+ * Animelist account + sync, backed by Vikas's Cloudflare Worker + D1 API
+ * (see AnimelistApiConfig.BASE_URL). Replaces the old Firebase Auth/Firestore
+ * implementation; public interface and local per-profile partitions are the
+ * same, so UI/ViewModels are unchanged apart from the email/password form.
+ *
+ * Signed out, the app works fully offline on the "local" partition exactly as
+ * before. Sync is full-state: GET /sync on sign-in/restore, PUT /sync after
+ * profile/library/progress changes (debounced for mutation events).
+ */
 @Singleton
 class AccountRepository @Inject constructor(
     @ApplicationContext private val appContext: Context,
-    private val authNullable: FirebaseAuth?,
-    private val firestoreNullable: FirebaseFirestore?,
+    private val api: AnimelistApi,
+    private val sessionStore: SessionStore,
     private val libraryRepository: LibraryRepository,
     private val hiddenCategoriesRepository: HiddenCategoriesRepository,
     private val readingProgressRepository: ReadingProgressRepository,
@@ -61,114 +53,115 @@ class AccountRepository @Inject constructor(
 ) {
     companion object {
         const val MAX_PROFILES = 6
-        const val RECENT_AUTH_WINDOW_MS = 4 * 60 * 1000L
-        private const val FIRESTORE_BATCH_LIMIT = 450
         private const val TAG = "AccountRepository"
         internal val SAFE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
     }
 
-    // Null when Firebase is not configured in this build (no google-services.json).
-    // Account/login/sync entry points check currentUser / web client id first and
-    // fail gracefully; these accessors only throw if a signed-in-only path is
-    // reached without configuration.
-    val isFirebaseConfigured: Boolean
-        get() = authNullable != null && firestoreNullable != null
-
-    private val auth: FirebaseAuth
-        get() = authNullable
-            ?: throw IllegalStateException("Account sign-in is not configured in this build.")
-
-    private val firestore: FirebaseFirestore
-        get() = firestoreNullable
-            ?: throw IllegalStateException("Cloud sync is not configured in this build.")
+    private class RemoteProfile(
+        var profile: WatchProfile,
+        val library: MutableMap<String, JSONObject> = linkedMapOf(),
+        val progress: MutableMap<String, JSONObject> = linkedMapOf(),
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val syncMutex = Mutex()
+    private var pushJob: Job? = null
 
     private val _sessionState = MutableStateFlow(AccountSessionState())
     val sessionState: StateFlow<AccountSessionState> = _sessionState.asStateFlow()
 
-    private var accountListener: ListenerRegistration? = null
-    private var profilesListener: ListenerRegistration? = null
-    private var attachedUid: String? = null
+    @Volatile
+    private var session: StoredSession? = null
 
     @Volatile
     private var isDeletingAccount: Boolean = false
 
-    private val authListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-        if (isDeletingAccount) return@AuthStateListener
-        val user = firebaseAuth.currentUser
-        if (user == null || user.uid.isBlank()) {
-            detachListeners()
-            activeProfileStore.setLocal()
-            _sessionState.value = AccountSessionState()
-        } else {
-            val sanitizedPhoto = AvatarImageHelper.sanitizeRemotePhotoUrl(user.photoUrl?.toString())
-            _sessionState.update { current ->
-                current.copy(
-                    signedIn = true,
-                    uid = user.uid,
-                    displayName = user.displayName?.trim().orEmpty().ifBlank { "Animelist User" },
-                    email = user.email.orEmpty(),
-                    googlePhotoUrl = sanitizedPhoto,
-                    errorMessage = null,
+    // Last known server state; PUT /sync always sends this full state.
+    private var remoteAccount: UserAccount? = null
+
+    // Guard: never PUT before the first GET /sync of this session, otherwise an
+    // empty local cache would wipe the server's full state.
+    @Volatile
+    private var remoteLoaded: Boolean = false
+    private val remoteProfiles = linkedMapOf<String, RemoteProfile>()
+
+    init {
+        restoreSession()
+        observeLocalProfileMutations()
+        observeHiddenCategoryChanges()
+    }
+
+    // ---------- session restore ----------
+
+    private fun restoreSession() {
+        val stored = sessionStore.load() ?: return
+        session = stored
+        _sessionState.value = AccountSessionState(
+            signedIn = true,
+            uid = stored.uid,
+            displayName = stored.displayName.ifBlank { "Animelist User" },
+            email = stored.email,
+        )
+        scope.launch {
+            try {
+                val me = api.me(stored.token)
+                val fresh = stored.copy(
+                    email = me.optString("email").ifBlank { stored.email },
+                    displayName = me.optString("displayName").ifBlank { stored.displayName },
                 )
-            }
-            if (attachedUid != user.uid) {
-                attachListeners(user.uid)
-                scope.launch {
-                    ensureAccountAndDefaultProfile(user)
+                session = fresh
+                sessionStore.save(fresh)
+                refreshFromServer()
+                ensureDefaultProfile(fresh.displayName)
+                val activeId = _sessionState.value.activeProfileId
+                if (activeId.isNotBlank()) {
+                    activeProfileStore.setCloudProfile(fresh.uid, activeId)
+                    syncProfile(fresh.uid, activeId)
                 }
+            } catch (e: AnimelistApiException) {
+                if (e.status == 401) {
+                    // Token expired/revoked: fall back to signed-out local mode.
+                    session = null
+                    sessionStore.clear()
+                    remoteAccount = null
+                    remoteProfiles.clear()
+                    remoteLoaded = false
+                    activeProfileStore.setLocal()
+                    _sessionState.value = AccountSessionState(
+                        statusMessage = "Session expired. Please sign in again.",
+                    )
+                } else {
+                    Log.w(TAG, "Session restore check failed", e)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Session restore failed", e)
             }
         }
     }
 
-    init {
-        authNullable?.addAuthStateListener(authListener)
-        observeLocalProfileMutations()
-        observeHiddenCategoryChanges()
-    }
+    // ---------- local mutation observers ----------
 
     private fun observeLocalProfileMutations() {
         scope.launch {
             libraryRepository.mutationEvents.collect { event ->
                 if (isDeletingAccount) return@collect
-                val uid = authNullable?.currentUser?.uid ?: return@collect
+                val uid = session?.uid ?: return@collect
                 val activeProfileId = _sessionState.value.activeProfileId
-                if (activeProfileId.isBlank() || !SAFE_ID_REGEX.matches(uid) || !SAFE_ID_REGEX.matches(activeProfileId)) {
+                if (activeProfileId.isBlank() || !SAFE_ID_REGEX.matches(activeProfileId)) {
                     return@collect
                 }
-                val expectedKey = ActiveProfileStore.cloudKey(uid, activeProfileId)
-                when (event) {
-                    is ProfileMutationEvent.LibraryUpsert -> {
-                        if (event.profileKey == expectedKey) {
-                            pushSingleLibraryItem(uid, activeProfileId, event.item)
-                        }
-                    }
-                    is ProfileMutationEvent.LibraryDelete -> {
-                        if (event.profileKey == expectedKey) {
-                            deleteSingleLibraryItem(uid, activeProfileId, event.subjectId)
-                        }
-                    }
-                    is ProfileMutationEvent.ProgressUpsert -> {
-                        if (event.profileKey == expectedKey) {
-                            pushSingleProgressItem(uid, activeProfileId, event.progress)
-                        }
-                    }
-                    is ProfileMutationEvent.ProgressDelete -> {
-                        if (event.profileKey == expectedKey) {
-                            deleteSingleProgressItem(uid, activeProfileId, event.key)
-                        }
-                    }
-                    is ProfileMutationEvent.ProgressDeleteSubject -> {
-                        if (event.profileKey == expectedKey) {
-                            deleteCloudProgressForSubject(uid, activeProfileId, event.subjectId)
-                        }
-                    }
-                    is ProfileMutationEvent.HistoryCleared -> {
-                        if (event.profileKey == expectedKey) {
-                            clearCloudProgressForProfile(uid, activeProfileId)
-                        }
-                    }
+                val eventKey = when (event) {
+                    is ProfileMutationEvent.LibraryUpsert -> event.profileKey
+                    is ProfileMutationEvent.LibraryDelete -> event.profileKey
+                    is ProfileMutationEvent.ProgressUpsert -> event.profileKey
+                    is ProfileMutationEvent.ProgressDelete -> event.profileKey
+                    is ProfileMutationEvent.ProgressDeleteSubject -> event.profileKey
+                    is ProfileMutationEvent.HistoryCleared -> event.profileKey
+                }
+                if (eventKey == ActiveProfileStore.cloudKey(uid, activeProfileId)) {
+                    schedulePush(activeProfileId)
                 }
             }
         }
@@ -178,16 +171,45 @@ class AccountRepository @Inject constructor(
         scope.launch {
             hiddenCategoriesRepository.changes.collect { event ->
                 if (isDeletingAccount) return@collect
-                val uid = authNullable?.currentUser?.uid ?: return@collect
+                val uid = session?.uid ?: return@collect
                 val activeProfileId = _sessionState.value.activeProfileId
-                if (activeProfileId.isBlank() || !SAFE_ID_REGEX.matches(uid) || !SAFE_ID_REGEX.matches(activeProfileId)) {
+                if (activeProfileId.isBlank() || !SAFE_ID_REGEX.matches(activeProfileId)) {
                     return@collect
                 }
-                val expectedKey = ActiveProfileStore.cloudKey(uid, activeProfileId)
-                if (event.profileKey == expectedKey) {
-                    pushHiddenCategories(uid, activeProfileId, event.hiddenTitles)
+                if (event.profileKey == ActiveProfileStore.cloudKey(uid, activeProfileId)) {
+                    val sanitized = event.hiddenTitles
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() && it.length <= 100 }
+                        .distinctBy { HiddenCategoriesRepository.normalize(it) }
+                        .take(HiddenCategoriesRepository.MAX_HIDDEN)
+                    remoteProfiles[activeProfileId]?.let { remote ->
+                        remote.profile = remote.profile.copy(hiddenCategories = sanitized)
+                    }
+                    _sessionState.update { current ->
+                        current.copy(
+                            profiles = current.profiles.map {
+                                if (it.id == activeProfileId) it.copy(hiddenCategories = sanitized) else it
+                            },
+                        )
+                    }
+                    schedulePush(activeProfileId, rebuildFromLocal = false)
                 }
             }
+        }
+    }
+
+    /** Debounced full-state push after local changes. */
+    private fun schedulePush(profileId: String, rebuildFromLocal: Boolean = true) {
+        pushJob?.cancel()
+        pushJob = scope.launch {
+            delay(1_000)
+            val uid = session?.uid ?: return@launch
+            runCatching {
+                syncMutex.withLock {
+                    if (rebuildFromLocal) rebuildProfileFromLocal(uid, profileId)
+                    pushSyncLocked()
+                }
+            }.onFailure { Log.w(TAG, "Background sync push failed", it) }
         }
     }
 
@@ -195,457 +217,128 @@ class AccountRepository @Inject constructor(
         _sessionState.update { it.copy(statusMessage = null, errorMessage = null) }
     }
 
-    suspend fun signInWithGoogle(activityContext: Context): Result<Unit> {
-        val activity = activityContext.findActivity()
-            ?: return Result.failure(IllegalStateException("Unable to open sign-in from this screen."))
+    // ---------- auth ----------
 
-        val webClientId = runCatching { appContext.getString(R.string.default_web_client_id) }.getOrNull()
-        if (webClientId.isNullOrBlank()) {
-            val msg = "Google Sign-In configuration is missing."
-            _sessionState.update { it.copy(errorMessage = msg) }
-            return Result.failure(IllegalStateException(msg))
-        }
+    suspend fun signInWithEmail(email: String, password: String): Result<Unit> =
+        authenticate { api.login(email.trim(), password) }
 
+    suspend fun registerWithEmail(
+        email: String,
+        password: String,
+        displayName: String,
+    ): Result<Unit> = authenticate {
+        api.register(email.trim(), password, displayName.trim().take(80))
+    }
+
+    private suspend fun authenticate(call: suspend () -> JSONObject): Result<Unit> {
         _sessionState.update { it.copy(busy = true, errorMessage = null, statusMessage = null) }
         return try {
-            val googleIdTokenCredential = fetchGoogleIdTokenCredential(activity, webClientId)
-            val firebaseCred = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
-            val authResult = auth.signInWithCredential(firebaseCred).await()
-            val user = authResult.user
-                ?: error("Google Sign-In completed without a user account.")
-
-            val activeId = ensureAccountAndDefaultProfile(user)
-            if (!activeId.isNullOrBlank()) {
-                activeProfileStore.setCloudProfile(user.uid, activeId)
-                syncProfile(user.uid, activeId)
+            val response = call()
+            val token = response.optString("token")
+            val user = response.optJSONObject("user") ?: JSONObject()
+            val uid = user.optString("id")
+            if (token.isBlank() || uid.isBlank()) error("Sign-in failed. Please try again.")
+            val stored = StoredSession(
+                token = token,
+                uid = uid,
+                email = user.optString("email"),
+                displayName = user.optString("displayName").ifBlank { "Animelist User" },
+            )
+            session = stored
+            sessionStore.save(stored)
+            _sessionState.update {
+                it.copy(
+                    signedIn = true,
+                    uid = uid,
+                    displayName = stored.displayName,
+                    email = stored.email,
+                    errorMessage = null,
+                )
+            }
+            refreshFromServer()
+            ensureDefaultProfile(stored.displayName)
+            val activeId = _sessionState.value.activeProfileId
+            if (activeId.isNotBlank()) {
+                activeProfileStore.setCloudProfile(uid, activeId)
+                syncProfile(uid, activeId)
             }
             _sessionState.update {
                 it.copy(
                     busy = false,
-                    statusMessage = "Signed in as ${user.displayName ?: user.email ?: "Animelist User"}",
+                    statusMessage = "Signed in as ${stored.displayName}",
                     errorMessage = null,
                 )
             }
             Result.success(Unit)
-        } catch (e: GetCredentialCancellationException) {
-            Log.w(TAG, "Google sign-in cancelled by user", e)
-            _sessionState.update { it.copy(busy = false) }
-            Result.failure(e)
         } catch (e: CancellationException) {
             _sessionState.update { it.copy(busy = false) }
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Google sign-in failed", e)
-            _sessionState.update {
-                it.copy(
-                    busy = false,
-                    errorMessage = e.localizedMessage ?: "Sign-in failed. Please try again.",
-                )
-            }
-            Result.failure(e)
+            Log.e(TAG, "Sign-in failed", e)
+            val message = friendlyErrorMessage(e, "Sign-in failed. Please try again.")
+            _sessionState.update { it.copy(busy = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
         }
     }
 
     suspend fun signOut(activityContext: Context) {
         _sessionState.update { it.copy(busy = true, errorMessage = null, statusMessage = null) }
         withContext(NonCancellable) {
-            detachListeners()
+            pushJob?.cancel()
+            session?.token?.let { token -> runCatching { api.logout(token) } }
+            session = null
+            sessionStore.clear()
+            remoteAccount = null
+            remoteProfiles.clear()
+            remoteLoaded = false
             activeProfileStore.setLocal()
-            runCatching {
-                val credentialManager = CredentialManager.create(activityContext)
-                credentialManager.clearCredentialState(ClearCredentialStateRequest())
-            }.onFailure { err ->
-                Log.w(TAG, "clearCredentialState warning", err)
-            }
-            authNullable?.signOut()
             _sessionState.value = AccountSessionState(statusMessage = "Signed out")
         }
     }
 
-    /**
-     * Permanently deletes the signed-in Google user's Firestore account/profiles/library/progress,
-     * clears local per-profile Room & DataStore partitions, revokes/deletes the Firebase Auth user
-     * (with Google Credential Manager re-authentication if required), and clears Credential state.
-     */
+    /** Permanently deletes the Animelist account and all synced data. */
     suspend fun deleteAccount(activityContext: Context): Result<Unit> {
         if (isDeletingAccount) {
             return Result.failure(IllegalStateException("Account deletion is already in progress."))
         }
-        val activity = activityContext.findActivity()
-        val cachedProfileIds = _sessionState.value.profiles.map { it.id }
-        val activeProfileId = _sessionState.value.activeProfileId
-
+        val stored = session
+            ?: return Result.failure(IllegalStateException("Not signed in."))
+        val profileIds = (remoteProfiles.keys + _sessionState.value.profiles.map { it.id } + "main")
+            .distinct()
         isDeletingAccount = true
         _sessionState.update { it.copy(busy = true, errorMessage = null, statusMessage = null) }
-
-        val gateway = object : AccountDeletionGateway {
-            override val currentUid: String?
-                get() = authNullable?.currentUser?.uid
-            override val currentEmail: String?
-                get() = authNullable?.currentUser?.email
-            override val lastSignInTimestampMs: Long?
-                get() = authNullable?.currentUser?.metadata?.lastSignInTimestamp
-
-            override fun hasActivity(): Boolean = activity != null
-
-            override suspend fun reauthenticateWithGoogle() {
-                val hostActivity = activity
-                    ?: error("Unable to open Google verification from this screen.")
-                val user = authNullable?.currentUser
-                    ?: error("No signed-in Google account found.")
-                val webClientId = runCatching { appContext.getString(R.string.default_web_client_id) }.getOrNull()
-                if (webClientId.isNullOrBlank()) {
-                    error("Google Sign-In configuration is missing.")
-                }
-                val googleIdTokenCredential = fetchGoogleIdTokenCredential(hostActivity, webClientId)
-                val expectedEmail = user.email?.trim().orEmpty()
-                val chosenEmail = googleIdTokenCredential.id.trim()
-                if (expectedEmail.isNotBlank() && chosenEmail.isNotBlank() &&
-                    !expectedEmail.equals(chosenEmail, ignoreCase = true)
-                ) {
-                    throw AccountVerificationMismatchException(
-                        "Selected account ($chosenEmail) doesn't match $expectedEmail. Choose your signed-in Google account to delete it."
-                    )
-                }
-                val firebaseCred: AuthCredential =
-                    GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
-                user.reauthenticate(firebaseCred).await()
-            }
-
-            override fun detachRealtimeListeners() {
-                detachListeners()
-            }
-
-            override suspend fun deleteCloudDataAndCollectProfileIds(uid: String): List<String> {
-                return deleteAllCloudUserData(uid)
-            }
-
-            override suspend fun clearLocalPartitions(profileKeys: List<String>) {
-                for (key in profileKeys) {
-                    libraryRepository.clearLocalDataForProfile(key)
-                    hiddenCategoriesRepository.clearForProfile(key)
-                    readingProgressRepository.clearForProfile(key)
-                }
-            }
-
-            override suspend fun deleteAuthUser() {
-                val user = authNullable?.currentUser ?: return
-                try {
-                    user.delete().await()
-                } catch (e: FirebaseAuthRecentLoginRequiredException) {
-                    throw RecentLoginRequiredException(e)
-                } catch (e: FirebaseAuthInvalidUserException) {
-                    Log.w(TAG, "Auth user already deleted or disabled remotely", e)
-                }
-            }
-
-            override suspend fun clearSessionAndSignOut() {
-                withContext(NonCancellable) {
-                    detachListeners()
-                    activeProfileStore.setLocal()
-                    runCatching {
-                        val credentialManager = CredentialManager.create(activity ?: activityContext)
-                        credentialManager.clearCredentialState(ClearCredentialStateRequest())
-                    }.onFailure { err ->
-                        Log.w(TAG, "clearCredentialState warning after account deletion", err)
-                    }
-                    runCatching { authNullable?.signOut() }
-                }
-            }
-
-            override fun restoreListenersIfSignedIn() {
-                val remainingUid = authNullable?.currentUser?.uid
-                if (!remainingUid.isNullOrBlank() && attachedUid != remainingUid) {
-                    attachListeners(remainingUid)
-                }
-            }
-        }
-
         return try {
-            val result = AccountDeletionCoordinator.execute(
-                gateway = gateway,
-                cachedProfileIds = cachedProfileIds,
-                activeProfileId = activeProfileId,
+            api.deleteMe(stored.token)
+            pushJob?.cancel()
+            for (profileId in profileIds) {
+                val key = ActiveProfileStore.cloudKey(stored.uid, profileId)
+                libraryRepository.clearLocalDataForProfile(key)
+                hiddenCategoriesRepository.clearForProfile(key)
+                readingProgressRepository.clearForProfile(key)
+            }
+            session = null
+            sessionStore.clear()
+            remoteAccount = null
+            remoteProfiles.clear()
+            remoteLoaded = false
+            activeProfileStore.setLocal()
+            _sessionState.value = AccountSessionState(
+                statusMessage = "Animelist account and synced data permanently deleted",
             )
-            result.onSuccess {
-                _sessionState.value = AccountSessionState(
-                    statusMessage = "Google account and cloud data permanently deleted",
-                )
-            }.onFailure { err ->
-                val message = mapDeletionErrorMessage(err)
-                _sessionState.update {
-                    it.copy(
-                        busy = false,
-                        errorMessage = message,
-                    )
-                }
-            }
-            if (result.isFailure) {
-                Result.failure(IllegalStateException(mapDeletionErrorMessage(result.exceptionOrNull()!!), result.exceptionOrNull()))
-            } else {
-                result
-            }
+            Result.success(Unit)
         } catch (e: CancellationException) {
             _sessionState.update { it.copy(busy = false) }
-            gateway.restoreListenersIfSignedIn()
             throw e
+        } catch (e: Exception) {
+            val message = friendlyErrorMessage(e, "Failed to delete account. Please try again.")
+            _sessionState.update { it.copy(busy = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
         } finally {
             isDeletingAccount = false
         }
     }
 
-    private suspend fun fetchGoogleIdTokenCredential(
-        activity: Activity,
-        webClientId: String,
-    ): GoogleIdTokenCredential {
-        val credentialManager = CredentialManager.create(activity)
-        val googleOption = GetSignInWithGoogleOption.Builder(webClientId).build()
-        val request = GetCredentialRequest.Builder()
-            .addCredentialOption(googleOption)
-            .build()
-
-        val result = credentialManager.getCredential(
-            context = activity,
-            request = request,
-        )
-        val credential = result.credential
-        if (credential is CustomCredential &&
-            credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-        ) {
-            return GoogleIdTokenCredential.createFrom(credential.data)
-        }
-        error("Unexpected credential type received.")
-    }
-
-    private suspend fun deleteAllCloudUserData(uid: String): List<String> {
-        val path = "users/$uid"
-        return try {
-            val userRef = firestore.collection("users").document(uid)
-            val profileDocs = userRef.collection("profiles").get().await().documents
-            val profileIds = profileDocs.map { it.id }
-            val refsToDelete = mutableListOf<DocumentReference>()
-
-            for (profileDoc in profileDocs) {
-                val libraryDocs = profileDoc.reference.collection("library").get().await().documents
-                libraryDocs.forEach { refsToDelete.add(it.reference) }
-                val progressDocs = profileDoc.reference.collection("progress").get().await().documents
-                progressDocs.forEach { refsToDelete.add(it.reference) }
-                refsToDelete.add(profileDoc.reference)
-            }
-            refsToDelete.add(userRef)
-
-            for (chunk in refsToDelete.chunked(FIRESTORE_BATCH_LIMIT)) {
-                val batch = firestore.batch()
-                chunk.forEach { ref -> batch.delete(ref) }
-                batch.commit().await()
-            }
-            profileIds
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.DELETE, path)
-            throw e
-        }
-    }
-
-    private fun mapDeletionErrorMessage(err: Throwable): String {
-        return when (err) {
-            is GetCredentialCancellationException ->
-                "Google verification cancelled. Your account was not deleted."
-            is AccountVerificationMismatchException ->
-                err.message ?: "Selected Google account doesn't match the signed-in account."
-            is RecentLoginRequiredException,
-            is FirebaseAuthRecentLoginRequiredException ->
-                "Please confirm your Google sign-in and try deleting again."
-            is FirebaseAuthUserCollisionException,
-            is FirebaseAuthInvalidCredentialsException ->
-                "Google account verification didn't match this account. Please try again."
-            is Exception ->
-                friendlyErrorMessage(err, "Failed to delete Google account. Please try again.")
-            else ->
-                err.localizedMessage ?: "Failed to delete Google account. Please try again."
-        }
-    }
-
-    private fun attachListeners(uid: String) {
-        detachListeners()
-        if (uid.isBlank() || !SAFE_ID_REGEX.matches(uid)) return
-        attachedUid = uid
-
-        val userPath = "users/$uid"
-        accountListener = firestore.collection("users").document(uid)
-            .addSnapshotListener { snapshot, error ->
-                if (error != null) {
-                    FirestoreErrorHandler.logNonFatal(error, OperationType.GET, userPath)
-                    return@addSnapshotListener
-                }
-                if (snapshot != null && snapshot.exists()) {
-                    val account = snapshot.toUserAccountSafe()
-                    var resolvedActiveId = ""
-                    _sessionState.update { current ->
-                        val nextActive = account.activeProfileId.takeIf { id ->
-                            id.isNotBlank() && (current.profiles.isEmpty() || current.profiles.any { it.id == id })
-                        } ?: current.activeProfileId.takeIf { id ->
-                            current.profiles.any { it.id == id }
-                        } ?: current.profiles.firstOrNull()?.id.orEmpty()
-                        resolvedActiveId = nextActive
-                        current.copy(
-                            account = account,
-                            activeProfileId = nextActive,
-                        )
-                    }
-                    if (resolvedActiveId.isNotBlank()) {
-                        activeProfileStore.setCloudProfile(uid, resolvedActiveId)
-                    }
-                }
-            }
-
-        val profilesPath = "users/$uid/profiles"
-        profilesListener = firestore.collection("users").document(uid).collection("profiles")
-            .addSnapshotListener { snapshots, error ->
-                if (error != null) {
-                    FirestoreErrorHandler.logNonFatal(error, OperationType.LIST, profilesPath)
-                    return@addSnapshotListener
-                }
-                val docs = snapshots?.documents.orEmpty()
-                val list = docs
-                    .map { it.toWatchProfileSafe() }
-                    .sortedBy { it.createdAt?.seconds ?: Long.MAX_VALUE }
-
-                val hiddenByProfileId = docs
-                    .filter { it.contains("hiddenCategories") }
-                    .associate { doc ->
-                        doc.id to (doc.get("hiddenCategories") as? List<*>)
-                            ?.filterIsInstance<String>()
-                            .orEmpty()
-                    }
-                if (hiddenByProfileId.isNotEmpty()) {
-                    scope.launch {
-                        hiddenByProfileId.forEach { (pid, titles) ->
-                            hiddenCategoriesRepository.replaceForProfile(
-                                ActiveProfileStore.cloudKey(uid, pid),
-                                titles,
-                            )
-                        }
-                    }
-                }
-
-                var resolvedActive = ""
-                _sessionState.update { current ->
-                    resolvedActive = when {
-                        current.activeProfileId.isNotBlank() && list.any { it.id == current.activeProfileId } ->
-                            current.activeProfileId
-                        current.account?.activeProfileId?.isNotBlank() == true &&
-                            list.any { it.id == current.account.activeProfileId } ->
-                            current.account.activeProfileId
-                        else -> list.firstOrNull()?.id.orEmpty()
-                    }
-                    current.copy(
-                        profiles = list,
-                        activeProfileId = resolvedActive,
-                    )
-                }
-                if (resolvedActive.isNotBlank()) {
-                    activeProfileStore.setCloudProfile(uid, resolvedActive)
-                }
-            }
-    }
-
-    private fun detachListeners() {
-        accountListener?.remove()
-        accountListener = null
-        profilesListener?.remove()
-        profilesListener = null
-        attachedUid = null
-    }
-
-    private suspend fun ensureAccountAndDefaultProfile(user: FirebaseUser): String? {
-        val uid = user.uid
-        if (uid.isBlank() || !SAFE_ID_REGEX.matches(uid)) return null
-
-        val userRef = firestore.collection("users").document(uid)
-        val userPath = "users/$uid"
-        val displayName = user.displayName?.trim().orEmpty().take(80).ifBlank { "Animelist User" }
-        val photoUrl = AvatarImageHelper.sanitizeRemotePhotoUrl(user.photoUrl?.toString())
-
-        return try {
-            val userSnap = userRef.get().await()
-            if (!userSnap.exists()) {
-                val payload = mapOf(
-                    "userId" to uid,
-                    "displayName" to displayName,
-                    "photoUrl" to photoUrl,
-                    "activeProfileId" to "",
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-                userRef.set(payload).await()
-            } else {
-                val existing = userSnap.toUserAccountSafe()
-                if (existing.displayName != displayName || (photoUrl.isNotBlank() && existing.photoUrl.isBlank())) {
-                    val updates = mutableMapOf<String, Any>(
-                        "displayName" to displayName,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                    if (photoUrl.isNotBlank() && existing.photoUrl.isBlank()) {
-                        updates["photoUrl"] = photoUrl
-                    }
-                    userRef.update(updates).await()
-                }
-            }
-
-            val profilesCol = userRef.collection("profiles")
-            val existingProfiles = profilesCol.get().await()
-            val resolvedProfileId = if (existingProfiles.isEmpty) {
-                val defaultProfileId = "main"
-                val firstName = displayName.substringBefore(' ').take(30).ifBlank { "Main" }
-                val profilePayload = mapOf(
-                    "userId" to uid,
-                    "name" to firstName,
-                    "avatarData" to photoUrl,
-                    "accentColorHex" to ProfileAccentColors.palette.first(),
-                    "kidsProfile" to false,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-                profilesCol.document(defaultProfileId).set(profilePayload).await()
-                userRef.update(
-                    mapOf(
-                        "activeProfileId" to defaultProfileId,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-                defaultProfileId
-            } else {
-                val userAfter = userRef.get().await().toUserAccountSafe()
-                val validIds = existingProfiles.documents.map { it.id }
-                if (userAfter.activeProfileId.isBlank() || userAfter.activeProfileId !in validIds) {
-                    val fallbackId = validIds.first()
-                    userRef.update(
-                        mapOf(
-                            "activeProfileId" to fallbackId,
-                            "updatedAt" to FieldValue.serverTimestamp(),
-                        )
-                    ).await()
-                    fallbackId
-                } else {
-                    userAfter.activeProfileId
-                }
-            }
-
-            activeProfileStore.setCloudProfile(uid, resolvedProfileId)
-            _sessionState.update { it.copy(activeProfileId = resolvedProfileId) }
-            resolvedProfileId
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.WRITE, userPath)
-            _sessionState.update {
-                it.copy(errorMessage = e.localizedMessage ?: "Failed to initialize cloud profile.")
-            }
-            null
-        }
-    }
+    // ---------- profiles ----------
 
     suspend fun createProfile(
         name: String,
@@ -653,54 +346,38 @@ class AccountRepository @Inject constructor(
         accentColorHex: String,
         kidsProfile: Boolean,
     ): Result<WatchProfile> {
-        val uid = authNullable?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        val uid = session?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val cleanName = name.trim().take(30)
         if (cleanName.isBlank()) return Result.failure(IllegalArgumentException("Profile name is required"))
         if (_sessionState.value.profiles.size >= MAX_PROFILES) {
             return Result.failure(IllegalStateException("You can create up to $MAX_PROFILES profiles."))
         }
-
-        val cleanAvatar = sanitizeAvatarInput(avatarData)
-        val cleanColor = accentColorHex.trim().take(16).ifBlank { ProfileAccentColors.palette.first() }
-        val profileId = "p_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-        val path = "users/$uid/profiles/$profileId"
-
+        val created = WatchProfile(
+            id = "p_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+            userId = uid,
+            name = cleanName,
+            avatarData = sanitizeAvatarInput(avatarData),
+            accentColorHex = accentColorHex.trim().take(16)
+                .ifBlank { ProfileAccentColors.palette.first() },
+            kidsProfile = kidsProfile,
+            createdAtMs = System.currentTimeMillis(),
+            updatedAtMs = System.currentTimeMillis(),
+        )
         _sessionState.update { it.copy(busy = true, errorMessage = null) }
         return try {
-            val payload = mapOf(
-                "userId" to uid,
-                "name" to cleanName,
-                "avatarData" to cleanAvatar,
-                "accentColorHex" to cleanColor,
-                "kidsProfile" to kidsProfile,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            val userRef = firestore.collection("users").document(uid)
-            userRef.collection("profiles").document(profileId).set(payload).await()
-            userRef.update(
-                mapOf(
-                    "activeProfileId" to profileId,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
-
-            val created = WatchProfile(
-                id = profileId,
-                userId = uid,
-                name = cleanName,
-                avatarData = cleanAvatar,
-                accentColorHex = cleanColor,
-                kidsProfile = kidsProfile,
-            )
-            // Switch active partition to the brand-new profile so it starts completely empty & fresh
-            activeProfileStore.setCloudProfile(uid, profileId)
+            syncMutex.withLock {
+                remoteProfiles[created.id] = RemoteProfile(created)
+                remoteAccount = (remoteAccount ?: UserAccount(id = uid, userId = uid))
+                    .copy(activeProfileId = created.id)
+                pushSyncLocked()
+            }
+            activeProfileStore.setCloudProfile(uid, created.id)
             _sessionState.update { current ->
-                val merged = (current.profiles.filterNot { it.id == profileId } + created)
                 current.copy(
                     busy = false,
-                    profiles = merged,
-                    activeProfileId = profileId,
+                    profiles = current.profiles.filterNot { it.id == created.id } + created,
+                    activeProfileId = created.id,
+                    account = remoteAccount,
                     statusMessage = "Profile \"$cleanName\" created — fresh start ready",
                 )
             }
@@ -709,10 +386,10 @@ class AccountRepository @Inject constructor(
             _sessionState.update { it.copy(busy = false) }
             throw e
         } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.CREATE, path)
-            val msg = friendlyErrorMessage(e, "Failed to create profile.")
-            _sessionState.update { it.copy(busy = false, errorMessage = msg) }
-            Result.failure(IllegalStateException(msg, e))
+            remoteProfiles.remove(created.id)
+            val message = friendlyErrorMessage(e, "Failed to create profile.")
+            _sessionState.update { it.copy(busy = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
         }
     }
 
@@ -723,47 +400,32 @@ class AccountRepository @Inject constructor(
         accentColorHex: String,
         kidsProfile: Boolean,
     ): Result<Unit> {
-        val uid = authNullable?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        session?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         if (profile.id.isBlank() || !SAFE_ID_REGEX.matches(profile.id)) {
             return Result.failure(IllegalArgumentException("Invalid profile ID"))
         }
         val cleanName = name.trim().take(30)
         if (cleanName.isBlank()) return Result.failure(IllegalArgumentException("Profile name is required"))
-
-        val cleanAvatar = sanitizeAvatarInput(avatarData)
-        val cleanColor = accentColorHex.trim().take(16).ifBlank { ProfileAccentColors.palette.first() }
-        val path = "users/$uid/profiles/${profile.id}"
-
+        val updated = profile.copy(
+            name = cleanName,
+            avatarData = sanitizeAvatarInput(avatarData),
+            accentColorHex = accentColorHex.trim().take(16)
+                .ifBlank { ProfileAccentColors.palette.first() },
+            kidsProfile = kidsProfile,
+            updatedAtMs = System.currentTimeMillis(),
+        )
         _sessionState.update { it.copy(busy = true, errorMessage = null) }
         return try {
-            val updates = mapOf(
-                "name" to cleanName,
-                "avatarData" to cleanAvatar,
-                "accentColorHex" to cleanColor,
-                "kidsProfile" to kidsProfile,
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            firestore.collection("users").document(uid)
-                .collection("profiles").document(profile.id)
-                .update(updates)
-                .await()
-
+            syncMutex.withLock {
+                val remote = remoteProfiles[profile.id] ?: RemoteProfile(updated)
+                remote.profile = updated
+                remoteProfiles[profile.id] = remote
+                pushSyncLocked()
+            }
             _sessionState.update { current ->
-                val updatedList = current.profiles.map {
-                    if (it.id == profile.id) {
-                        it.copy(
-                            name = cleanName,
-                            avatarData = cleanAvatar,
-                            accentColorHex = cleanColor,
-                            kidsProfile = kidsProfile,
-                        )
-                    } else {
-                        it
-                    }
-                }
                 current.copy(
                     busy = false,
-                    profiles = updatedList,
+                    profiles = current.profiles.map { if (it.id == profile.id) updated else it },
                     statusMessage = "Profile updated",
                 )
             }
@@ -772,47 +434,45 @@ class AccountRepository @Inject constructor(
             _sessionState.update { it.copy(busy = false) }
             throw e
         } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.UPDATE, path)
-            val msg = friendlyErrorMessage(e, "Failed to update profile.")
-            _sessionState.update { it.copy(busy = false, errorMessage = msg) }
-            Result.failure(IllegalStateException(msg, e))
+            val message = friendlyErrorMessage(e, "Failed to update profile.")
+            _sessionState.update { it.copy(busy = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
         }
     }
 
     suspend fun deleteProfile(profileId: String): Result<Unit> {
-        val uid = authNullable?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        val uid = session?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val currentProfiles = _sessionState.value.profiles
         if (currentProfiles.size <= 1) {
-            val msg = "You must keep at least one watching profile."
-            _sessionState.update { it.copy(errorMessage = msg) }
-            return Result.failure(IllegalStateException(msg))
+            val message = "You must keep at least one watching profile."
+            _sessionState.update { it.copy(errorMessage = message) }
+            return Result.failure(IllegalStateException(message))
         }
         val remaining = currentProfiles.filterNot { it.id == profileId }
-        val path = "users/$uid/profiles/$profileId"
-
+        val removed = remoteProfiles[profileId]
         _sessionState.update { it.copy(busy = true, errorMessage = null) }
         return try {
-            val userRef = firestore.collection("users").document(uid)
-            val nextActiveId = if (_sessionState.value.activeProfileId == profileId && remaining.isNotEmpty()) {
-                val id = remaining.first().id
-                userRef.update(
-                    mapOf(
-                        "activeProfileId" to id,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-                activeProfileStore.setCloudProfile(uid, id)
-                id
+            val nextActiveId = if (_sessionState.value.activeProfileId == profileId) {
+                remaining.first().id
             } else {
                 _sessionState.value.activeProfileId
             }
-            userRef.collection("profiles").document(profileId).delete().await()
+            syncMutex.withLock {
+                remoteProfiles.remove(profileId)
+                remoteAccount = remoteAccount?.copy(activeProfileId = nextActiveId)
+                pushSyncLocked()
+            }
+            // Note: PUT /sync only deletes library/progress rows inside profiles
+            // it receives; the removed profile row itself is dropped from the
+            // payload, and its local partition is cleared below.
             libraryRepository.clearLocalDataForProfile(ActiveProfileStore.cloudKey(uid, profileId))
+            if (nextActiveId != profileId) activeProfileStore.setCloudProfile(uid, nextActiveId)
             _sessionState.update {
                 it.copy(
                     busy = false,
                     profiles = remaining,
                     activeProfileId = nextActiveId,
+                    account = remoteAccount,
                     statusMessage = "Profile deleted",
                 )
             }
@@ -821,29 +481,26 @@ class AccountRepository @Inject constructor(
             _sessionState.update { it.copy(busy = false) }
             throw e
         } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.DELETE, path)
-            val msg = friendlyErrorMessage(e, "Failed to delete profile.")
-            _sessionState.update { it.copy(busy = false, errorMessage = msg) }
-            Result.failure(IllegalStateException(msg, e))
+            if (removed != null) remoteProfiles[profileId] = removed
+            val message = friendlyErrorMessage(e, "Failed to delete profile.")
+            _sessionState.update { it.copy(busy = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
         }
     }
 
     suspend fun selectActiveProfile(profileId: String): Result<Unit> {
-        val uid = authNullable?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        val uid = session?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         if (profileId.isBlank() || !SAFE_ID_REGEX.matches(profileId)) {
             return Result.failure(IllegalArgumentException("Invalid profile ID"))
         }
-        val path = "users/$uid"
-        // Switch local Room partition FIRST so the new profile immediately sees ONLY its own data
         activeProfileStore.setCloudProfile(uid, profileId)
         _sessionState.update { it.copy(activeProfileId = profileId, errorMessage = null) }
         return try {
-            firestore.collection("users").document(uid).update(
-                mapOf(
-                    "activeProfileId" to profileId,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                )
-            ).await()
+            syncMutex.withLock {
+                remoteAccount = (remoteAccount ?: UserAccount(id = uid, userId = uid))
+                    .copy(activeProfileId = profileId)
+                pushSyncLocked()
+            }
             syncProfile(uid, profileId)
             val name = _sessionState.value.profiles.firstOrNull { it.id == profileId }?.name
             _sessionState.update {
@@ -853,198 +510,231 @@ class AccountRepository @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.UPDATE, path)
-            _sessionState.update {
-                it.copy(errorMessage = friendlyErrorMessage(e, "Failed to switch profile."))
-            }
-            Result.failure(e)
+            val message = friendlyErrorMessage(e, "Failed to switch profile.")
+            _sessionState.update { it.copy(errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
         }
     }
 
+    // ---------- sync ----------
+
     suspend fun syncNow(): Result<String> {
-        val uid = authNullable?.currentUser?.uid
+        val uid = session?.uid
         val profileId = _sessionState.value.activeProfileId.ifBlank {
             _sessionState.value.profiles.firstOrNull()?.id.orEmpty()
         }
-        if (uid.isNullOrBlank() || !SAFE_ID_REGEX.matches(uid)) {
+        if (uid.isNullOrBlank()) {
             return Result.failure(IllegalStateException("Sign in to sync your data."))
         }
         if (profileId.isBlank() || !SAFE_ID_REGEX.matches(profileId)) {
             return Result.failure(IllegalStateException("No active profile found."))
         }
-        return syncProfile(uid, profileId)
+        return try {
+            refreshFromServer()
+            syncProfile(uid, profileId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val message = friendlyErrorMessage(e, "Cloud sync failed.")
+            _sessionState.update { it.copy(syncing = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
+        }
     }
 
+    private suspend fun refreshFromServer() {
+        val stored = session ?: return
+        val payload = api.getSync(stored.token)
+        syncMutex.withLock {
+            applySyncPayloadLocked(stored.uid, payload)
+            remoteLoaded = true
+        }
+    }
+
+    private suspend fun ensureDefaultProfile(displayName: String) {
+        val stored = session ?: return
+        if (remoteProfiles.isNotEmpty()) return
+        val firstName = displayName.substringBefore(' ').take(30).ifBlank { "Main" }
+        val profile = WatchProfile(
+            id = "main",
+            userId = stored.uid,
+            name = firstName,
+            accentColorHex = ProfileAccentColors.palette.first(),
+            createdAtMs = System.currentTimeMillis(),
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        syncMutex.withLock {
+            if (remoteProfiles.isEmpty()) {
+                remoteProfiles[profile.id] = RemoteProfile(profile)
+                remoteAccount = (remoteAccount ?: UserAccount(
+                    id = stored.uid,
+                    userId = stored.uid,
+                    displayName = displayName,
+                )).copy(activeProfileId = profile.id)
+                pushSyncLocked()
+            }
+        }
+        _sessionState.update { current ->
+            current.copy(
+                profiles = listOf(profile),
+                activeProfileId = profile.id,
+                account = remoteAccount,
+            )
+        }
+    }
+
+    private fun applySyncPayloadLocked(uid: String, payload: JSONObject) {
+        val accountJson = payload.optJSONObject("account") ?: JSONObject()
+        val account = UserAccount(
+            id = uid,
+            userId = uid,
+            displayName = accountJson.optString("displayName"),
+            photoUrl = accountJson.optString("photoUrl"),
+            activeProfileId = accountJson.optString("activeProfileId"),
+        )
+        remoteAccount = account
+        remoteProfiles.clear()
+        val profilesJson = payload.optJSONArray("profiles") ?: JSONArray()
+        for (i in 0 until profilesJson.length()) {
+            val entry = profilesJson.optJSONObject(i) ?: continue
+            val profileId = entry.optString("profileId")
+            if (profileId.isBlank() || !SAFE_ID_REGEX.matches(profileId)) continue
+            val data = entry.optJSONObject("data") ?: JSONObject()
+            val profile = WatchProfile(
+                id = profileId,
+                userId = uid,
+                name = data.optString("name"),
+                avatarData = data.optString("avatarData"),
+                accentColorHex = data.optString("accentColorHex")
+                    .ifBlank { ProfileAccentColors.palette.first() },
+                hiddenCategories = data.optJSONArray("hiddenCategories").toStringList(),
+                kidsProfile = data.optBoolean("kidsProfile"),
+                createdAtMs = data.optLong("createdAtMs"),
+                updatedAtMs = data.optLong("updatedAtMs"),
+            )
+            val remote = RemoteProfile(profile)
+            entry.optJSONArray("library").forEachObject { item ->
+                val docId = item.optString("docId")
+                if (docId.isNotBlank()) remote.library[docId] = item.optJSONObject("data") ?: JSONObject()
+            }
+            entry.optJSONArray("progress").forEachObject { item ->
+                val docId = item.optString("docId")
+                if (docId.isNotBlank()) remote.progress[docId] = item.optJSONObject("data") ?: JSONObject()
+            }
+            remoteProfiles[profileId] = remote
+            if (profile.hiddenCategories.isNotEmpty()) {
+                scope.launch {
+                    hiddenCategoriesRepository.replaceForProfile(
+                        ActiveProfileStore.cloudKey(uid, profileId),
+                        profile.hiddenCategories,
+                    )
+                }
+            }
+        }
+        val profiles = remoteProfiles.values.map { it.profile }
+            .sortedBy { if (it.createdAtMs > 0) it.createdAtMs else Long.MAX_VALUE }
+        _sessionState.update { current ->
+            val activeId = when {
+                current.activeProfileId.isNotBlank() &&
+                    profiles.any { it.id == current.activeProfileId } -> current.activeProfileId
+                account.activeProfileId.isNotBlank() &&
+                    profiles.any { it.id == account.activeProfileId } -> account.activeProfileId
+                else -> profiles.firstOrNull()?.id.orEmpty()
+            }
+            current.copy(
+                account = account,
+                profiles = profiles,
+                activeProfileId = activeId,
+                displayName = account.displayName.ifBlank { current.displayName },
+            )
+        }
+        val activeId = _sessionState.value.activeProfileId
+        if (activeId.isNotBlank()) activeProfileStore.setCloudProfile(uid, activeId)
+    }
+
+    private fun buildSyncPayloadLocked(): JSONObject {
+        val account = remoteAccount
+        val accountJson = JSONObject()
+            .put("displayName", account?.displayName ?: _sessionState.value.displayName)
+            .put("photoUrl", account?.photoUrl.orEmpty())
+            .put("activeProfileId", account?.activeProfileId
+                ?: _sessionState.value.activeProfileId)
+        val profilesJson = JSONArray()
+        for ((profileId, remote) in remoteProfiles) {
+            val profile = remote.profile
+            val data = JSONObject()
+                .put("name", profile.name)
+                .put("avatarData", profile.avatarData)
+                .put("accentColorHex", profile.accentColorHex)
+                .put("hiddenCategories", JSONArray(profile.hiddenCategories))
+                .put("kidsProfile", profile.kidsProfile)
+                .put("createdAtMs", profile.createdAtMs)
+                .put("updatedAtMs", profile.updatedAtMs)
+            val libraryJson = JSONArray()
+            remote.library.forEach { (docId, item) ->
+                libraryJson.put(JSONObject().put("docId", docId).put("data", item))
+            }
+            val progressJson = JSONArray()
+            remote.progress.forEach { (docId, item) ->
+                progressJson.put(JSONObject().put("docId", docId).put("data", item))
+            }
+            profilesJson.put(
+                JSONObject()
+                    .put("profileId", profileId)
+                    .put("data", data)
+                    .put("library", libraryJson)
+                    .put("progress", progressJson),
+            )
+        }
+        return JSONObject().put("account", accountJson).put("profiles", profilesJson)
+    }
+
+    private suspend fun pushSyncLocked() {
+        if (!remoteLoaded) throw IllegalStateException("Sync not loaded yet. Please try again.")
+        val stored = session ?: throw IllegalStateException("Not signed in")
+        api.putSync(stored.token, buildSyncPayloadLocked())
+    }
+
+    /** Merge local partition with cached remote state (newer timestamp wins), then push. */
     private suspend fun syncProfile(uid: String, profileId: String): Result<String> {
         val localProfileKey = ActiveProfileStore.cloudKey(uid, profileId)
-        val basePath = "users/$uid/profiles/$profileId"
         _sessionState.update { it.copy(syncing = true, errorMessage = null) }
         return try {
-            val profileRef = firestore.collection("users").document(uid)
-                .collection("profiles").document(profileId)
-            val libraryCol = profileRef.collection("library")
-            val progressCol = profileRef.collection("progress")
-
-            // 1. Sync Watchlist & Favorites strictly for this profile
-            val remoteLibraryDocs = libraryCol.get().await().documents
-            val remoteLibraryMap = remoteLibraryDocs.associateBy { it.id }
-            val localLibrary = libraryRepository.getAllLibraryItemsForProfile(localProfileKey)
             var libraryCount = 0
+            var progressCount = 0
+            syncMutex.withLock {
+                val remote = remoteProfiles[profileId]
+                    ?: RemoteProfile(WatchProfile(id = profileId, userId = uid))
+                        .also { remoteProfiles[profileId] = it }
 
-            val localLibraryByDocId = localLibrary.associateBy { toSafeDocId(it.subjectId) }
-            for ((docId, local) in localLibraryByDocId) {
-                val remoteSnap = remoteLibraryMap[docId]
-                val title = local.title.trim().take(200).ifBlank { "Untitled" }
-                if (remoteSnap == null) {
-                    val createMap = mapOf(
-                        "userId" to uid,
-                        "profileId" to profileId,
-                        "subjectId" to local.subjectId.take(128),
-                        "detailPath" to local.detailPath.take(300),
-                        "title" to title,
-                        "posterUrl" to local.posterUrl.take(1000),
-                        "backdropUrl" to local.backdropUrl.take(1000),
-                        "releaseYear" to local.releaseYear.take(20),
-                        "rating" to local.rating.take(20),
-                        "categoryValue" to local.categoryValue.coerceIn(0, 100),
-                        "genresCsv" to local.genresCsv.take(500),
-                        "inWatchlist" to local.inWatchlist,
-                        "favorite" to local.isFavorite,
-                        "addedAtMs" to local.addedAtMs.coerceAtLeast(0L),
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                    libraryCol.document(docId).set(createMap).await()
-                    libraryCount++
-                } else {
-                    val remote = remoteSnap.toCloudLibrarySafe()
-                    if (local.addedAtMs > remote.addedAtMs) {
-                        val updateMap = mapOf(
-                            "detailPath" to local.detailPath.take(300),
-                            "title" to title,
-                            "posterUrl" to local.posterUrl.take(1000),
-                            "backdropUrl" to local.backdropUrl.take(1000),
-                            "releaseYear" to local.releaseYear.take(20),
-                            "rating" to local.rating.take(20),
-                            "categoryValue" to local.categoryValue.coerceIn(0, 100),
-                            "genresCsv" to local.genresCsv.take(500),
-                            "inWatchlist" to local.inWatchlist,
-                            "favorite" to local.isFavorite,
-                            "addedAtMs" to local.addedAtMs.coerceAtLeast(0L),
-                            "updatedAt" to FieldValue.serverTimestamp(),
-                        )
-                        libraryCol.document(docId).update(updateMap).await()
-                        libraryCount++
+                val localLibrary = libraryRepository.getAllLibraryItemsForProfile(localProfileKey)
+                    .associateBy { toSafeDocId(it.subjectId) }
+                for ((docId, data) in remote.library) {
+                    val remoteItem = data.toLibraryEntity(docId, localProfileKey) ?: continue
+                    val local = localLibrary[docId]
+                    if (local == null || remoteItem.addedAtMs >= local.addedAtMs) {
+                        if (remoteItem.inWatchlist || remoteItem.isFavorite) {
+                            libraryRepository.upsertCloudLibraryItem(localProfileKey, remoteItem)
+                            libraryCount++
+                        }
                     }
                 }
-            }
 
-            for (remoteSnap in remoteLibraryDocs) {
-                val remote = remoteSnap.toCloudLibrarySafe()
-                if (remote.subjectId.isNotBlank() && (remote.inWatchlist || remote.favorite)) {
-                    libraryRepository.upsertCloudLibraryItem(
-                        localProfileKey,
-                        LibraryItemEntity(
-                            subjectId = remote.subjectId,
-                            detailPath = remote.detailPath,
-                            title = remote.title,
-                            posterUrl = remote.posterUrl,
-                            backdropUrl = remote.backdropUrl,
-                            releaseYear = remote.releaseYear,
-                            rating = remote.rating,
-                            categoryValue = remote.categoryValue,
-                            genresCsv = remote.genresCsv,
-                            inWatchlist = remote.inWatchlist,
-                            isFavorite = remote.favorite,
-                            addedAtMs = remote.addedAtMs,
-                            profileId = localProfileKey,
-                        ),
-                    )
-                    libraryCount++
-                }
-            }
-
-            // 2. Sync Watch Progress / Continue Watching strictly for this profile
-            val remoteProgressDocs = progressCol.get().await().documents
-            val remoteProgressMap = remoteProgressDocs.associateBy { it.id }
-            val localProgress = libraryRepository.getAllWatchHistoryForProfile(localProfileKey)
-            var progressCount = 0
-
-            val localProgressByDocId = localProgress.associateBy { toSafeDocId(it.key) }
-            for ((docId, local) in localProgressByDocId) {
-                val remoteSnap = remoteProgressMap[docId]
-                val title = local.title.trim().take(200).ifBlank { "Untitled" }
-                if (remoteSnap == null) {
-                    val createMap = mapOf(
-                        "userId" to uid,
-                        "profileId" to profileId,
-                        "progressKey" to local.key.take(160),
-                        "subjectId" to local.subjectId.take(128),
-                        "detailPath" to local.detailPath.take(300),
-                        "title" to title,
-                        "posterUrl" to local.posterUrl.take(1000),
-                        "backdropUrl" to local.backdropUrl.take(1000),
-                        "categoryValue" to local.categoryValue.coerceIn(0, 100),
-                        "season" to local.season.coerceIn(0, 500),
-                        "episode" to local.episode.coerceIn(0, 5000),
-                        "positionMs" to local.positionMs.coerceAtLeast(0L),
-                        "durationMs" to local.durationMs.coerceAtLeast(0L),
-                        "lastWatchedAtMs" to local.lastWatchedAtMs.coerceAtLeast(0L),
-                        "completed" to local.completed,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                    progressCol.document(docId).set(createMap).await()
-                    progressCount++
-                } else {
-                    val remote = remoteSnap.toCloudProgressSafe()
-                    if (local.lastWatchedAtMs > remote.lastWatchedAtMs) {
-                        val updateMap = mapOf(
-                            "detailPath" to local.detailPath.take(300),
-                            "title" to title,
-                            "posterUrl" to local.posterUrl.take(1000),
-                            "backdropUrl" to local.backdropUrl.take(1000),
-                            "categoryValue" to local.categoryValue.coerceIn(0, 100),
-                            "season" to local.season.coerceIn(0, 500),
-                            "episode" to local.episode.coerceIn(0, 5000),
-                            "positionMs" to local.positionMs.coerceAtLeast(0L),
-                            "durationMs" to local.durationMs.coerceAtLeast(0L),
-                            "lastWatchedAtMs" to local.lastWatchedAtMs.coerceAtLeast(0L),
-                            "completed" to local.completed,
-                            "updatedAt" to FieldValue.serverTimestamp(),
-                        )
-                        progressCol.document(docId).update(updateMap).await()
+                val localProgress = libraryRepository.getAllWatchHistoryForProfile(localProfileKey)
+                    .associateBy { toSafeDocId(it.key) }
+                for ((docId, data) in remote.progress) {
+                    val remoteItem = data.toProgressEntity(docId, localProfileKey) ?: continue
+                    val local = localProgress[docId]
+                    if (local == null || remoteItem.lastWatchedAtMs >= local.lastWatchedAtMs) {
+                        libraryRepository.upsertCloudProgress(localProfileKey, remoteItem)
                         progressCount++
                     }
                 }
-            }
 
-            for (remoteSnap in remoteProgressDocs) {
-                val remote = remoteSnap.toCloudProgressSafe()
-                if (remote.progressKey.isNotBlank() && remote.subjectId.isNotBlank()) {
-                    libraryRepository.upsertCloudProgress(
-                        localProfileKey,
-                        WatchProgressEntity(
-                            key = remote.progressKey,
-                            subjectId = remote.subjectId,
-                            detailPath = remote.detailPath,
-                            title = remote.title,
-                            posterUrl = remote.posterUrl,
-                            backdropUrl = remote.backdropUrl,
-                            categoryValue = remote.categoryValue,
-                            season = remote.season,
-                            episode = remote.episode,
-                            positionMs = remote.positionMs,
-                            durationMs = remote.durationMs,
-                            lastWatchedAtMs = remote.lastWatchedAtMs,
-                            completed = remote.completed,
-                            profileId = localProfileKey,
-                        ),
-                    )
-                    progressCount++
-                }
+                rebuildProfileFromLocal(uid, profileId)
+                libraryCount = maxOf(libraryCount, remote.library.size)
+                progressCount = maxOf(progressCount, remote.progress.size)
+                pushSyncLocked()
             }
-
             val summary = "Synced • $libraryCount saved, $progressCount watched"
             _sessionState.update { it.copy(syncing = false, statusMessage = summary, errorMessage = null) }
             Result.success(summary)
@@ -1052,229 +742,117 @@ class AccountRepository @Inject constructor(
             _sessionState.update { it.copy(syncing = false) }
             throw e
         } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.WRITE, basePath)
-            _sessionState.update {
-                it.copy(
-                    syncing = false,
-                    errorMessage = friendlyErrorMessage(e, "Cloud sync failed."),
-                )
-            }
-            Result.failure(e)
+            Log.w(TAG, "Sync failed", e)
+            val message = friendlyErrorMessage(e, "Cloud sync failed.")
+            _sessionState.update { it.copy(syncing = false, errorMessage = message) }
+            Result.failure(IllegalStateException(message, e))
         }
     }
 
-    private suspend fun pushSingleLibraryItem(uid: String, profileId: String, local: LibraryItemEntity) {
-        val docId = toSafeDocId(local.subjectId)
-        val path = "users/$uid/profiles/$profileId/library/$docId"
-        val docRef = firestore.collection("users").document(uid)
-            .collection("profiles").document(profileId)
-            .collection("library").document(docId)
-        val title = local.title.trim().take(200).ifBlank { "Untitled" }
-        try {
-            val snap = docRef.get().await()
-            if (!snap.exists()) {
-                docRef.set(
-                    mapOf(
-                        "userId" to uid,
-                        "profileId" to profileId,
-                        "subjectId" to local.subjectId.take(128),
-                        "detailPath" to local.detailPath.take(300),
-                        "title" to title,
-                        "posterUrl" to local.posterUrl.take(1000),
-                        "backdropUrl" to local.backdropUrl.take(1000),
-                        "releaseYear" to local.releaseYear.take(20),
-                        "rating" to local.rating.take(20),
-                        "categoryValue" to local.categoryValue.coerceIn(0, 100),
-                        "genresCsv" to local.genresCsv.take(500),
-                        "inWatchlist" to local.inWatchlist,
-                        "favorite" to local.isFavorite,
-                        "addedAtMs" to local.addedAtMs.coerceAtLeast(0L),
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            } else {
-                docRef.update(
-                    mapOf(
-                        "detailPath" to local.detailPath.take(300),
-                        "title" to title,
-                        "posterUrl" to local.posterUrl.take(1000),
-                        "backdropUrl" to local.backdropUrl.take(1000),
-                        "releaseYear" to local.releaseYear.take(20),
-                        "rating" to local.rating.take(20),
-                        "categoryValue" to local.categoryValue.coerceIn(0, 100),
-                        "genresCsv" to local.genresCsv.take(500),
-                        "inWatchlist" to local.inWatchlist,
-                        "favorite" to local.isFavorite,
-                        "addedAtMs" to local.addedAtMs.coerceAtLeast(0L),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.WRITE, path)
+    private suspend fun rebuildProfileFromLocal(uid: String, profileId: String) {
+        val remote = remoteProfiles[profileId] ?: return
+        val localProfileKey = ActiveProfileStore.cloudKey(uid, profileId)
+        remote.library.clear()
+        libraryRepository.getAllLibraryItemsForProfile(localProfileKey).forEach { item ->
+            remote.library[toSafeDocId(item.subjectId)] = item.toJson(uid, profileId)
+        }
+        remote.progress.clear()
+        libraryRepository.getAllWatchHistoryForProfile(localProfileKey).forEach { item ->
+            remote.progress[toSafeDocId(item.key)] = item.toJson(uid, profileId)
         }
     }
 
-    private suspend fun deleteSingleLibraryItem(uid: String, profileId: String, subjectId: String) {
-        val docId = toSafeDocId(subjectId)
-        val path = "users/$uid/profiles/$profileId/library/$docId"
-        try {
-            firestore.collection("users").document(uid)
-                .collection("profiles").document(profileId)
-                .collection("library").document(docId)
-                .delete()
-                .await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.DELETE, path)
-        }
+    // ---------- JSON mapping (same field names as the old Firestore docs) ----------
+
+    private fun LibraryItemEntity.toJson(uid: String, profileId: String): JSONObject = JSONObject()
+        .put("userId", uid)
+        .put("profileId", profileId)
+        .put("subjectId", subjectId.take(128))
+        .put("detailPath", detailPath.take(300))
+        .put("title", title.trim().take(200).ifBlank { "Untitled" })
+        .put("posterUrl", posterUrl.take(1000))
+        .put("backdropUrl", backdropUrl.take(1000))
+        .put("releaseYear", releaseYear.take(20))
+        .put("rating", rating.take(20))
+        .put("categoryValue", categoryValue.coerceIn(0, 100))
+        .put("genresCsv", genresCsv.take(500))
+        .put("inWatchlist", inWatchlist)
+        .put("favorite", isFavorite)
+        .put("addedAtMs", addedAtMs.coerceAtLeast(0L))
+
+    private fun WatchProgressEntity.toJson(uid: String, profileId: String): JSONObject = JSONObject()
+        .put("userId", uid)
+        .put("profileId", profileId)
+        .put("progressKey", key.take(160))
+        .put("subjectId", subjectId.take(128))
+        .put("detailPath", detailPath.take(300))
+        .put("title", title.trim().take(200).ifBlank { "Untitled" })
+        .put("posterUrl", posterUrl.take(1000))
+        .put("backdropUrl", backdropUrl.take(1000))
+        .put("categoryValue", categoryValue.coerceIn(0, 100))
+        .put("season", season.coerceIn(0, 500))
+        .put("episode", episode.coerceIn(0, 5000))
+        .put("positionMs", positionMs.coerceAtLeast(0L))
+        .put("durationMs", durationMs.coerceAtLeast(0L))
+        .put("lastWatchedAtMs", lastWatchedAtMs.coerceAtLeast(0L))
+        .put("completed", completed)
+
+    private fun JSONObject.toLibraryEntity(docId: String, localProfileKey: String): LibraryItemEntity? {
+        val subjectId = optString("subjectId")
+        if (subjectId.isBlank()) return null
+        return LibraryItemEntity(
+            subjectId = subjectId,
+            detailPath = optString("detailPath"),
+            title = optString("title"),
+            posterUrl = optString("posterUrl"),
+            backdropUrl = optString("backdropUrl"),
+            releaseYear = optString("releaseYear"),
+            rating = optString("rating"),
+            categoryValue = optInt("categoryValue"),
+            genresCsv = optString("genresCsv"),
+            inWatchlist = optBoolean("inWatchlist"),
+            isFavorite = optBoolean("favorite"),
+            addedAtMs = optLong("addedAtMs"),
+            profileId = localProfileKey,
+        )
     }
 
-    private suspend fun pushSingleProgressItem(uid: String, profileId: String, local: WatchProgressEntity) {
-        val docId = toSafeDocId(local.key)
-        val path = "users/$uid/profiles/$profileId/progress/$docId"
-        val docRef = firestore.collection("users").document(uid)
-            .collection("profiles").document(profileId)
-            .collection("progress").document(docId)
-        val title = local.title.trim().take(200).ifBlank { "Untitled" }
-        try {
-            val snap = docRef.get().await()
-            if (!snap.exists()) {
-                docRef.set(
-                    mapOf(
-                        "userId" to uid,
-                        "profileId" to profileId,
-                        "progressKey" to local.key.take(160),
-                        "subjectId" to local.subjectId.take(128),
-                        "detailPath" to local.detailPath.take(300),
-                        "title" to title,
-                        "posterUrl" to local.posterUrl.take(1000),
-                        "backdropUrl" to local.backdropUrl.take(1000),
-                        "categoryValue" to local.categoryValue.coerceIn(0, 100),
-                        "season" to local.season.coerceIn(0, 500),
-                        "episode" to local.episode.coerceIn(0, 5000),
-                        "positionMs" to local.positionMs.coerceAtLeast(0L),
-                        "durationMs" to local.durationMs.coerceAtLeast(0L),
-                        "lastWatchedAtMs" to local.lastWatchedAtMs.coerceAtLeast(0L),
-                        "completed" to local.completed,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            } else {
-                docRef.update(
-                    mapOf(
-                        "detailPath" to local.detailPath.take(300),
-                        "title" to title,
-                        "posterUrl" to local.posterUrl.take(1000),
-                        "backdropUrl" to local.backdropUrl.take(1000),
-                        "categoryValue" to local.categoryValue.coerceIn(0, 100),
-                        "season" to local.season.coerceIn(0, 500),
-                        "episode" to local.episode.coerceIn(0, 5000),
-                        "positionMs" to local.positionMs.coerceAtLeast(0L),
-                        "durationMs" to local.durationMs.coerceAtLeast(0L),
-                        "lastWatchedAtMs" to local.lastWatchedAtMs.coerceAtLeast(0L),
-                        "completed" to local.completed,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                ).await()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.WRITE, path)
-        }
+    private fun JSONObject.toProgressEntity(docId: String, localProfileKey: String): WatchProgressEntity? {
+        val progressKey = optString("progressKey")
+        val subjectId = optString("subjectId")
+        if (progressKey.isBlank() || subjectId.isBlank()) return null
+        return WatchProgressEntity(
+            key = progressKey,
+            subjectId = subjectId,
+            detailPath = optString("detailPath"),
+            title = optString("title"),
+            posterUrl = optString("posterUrl"),
+            backdropUrl = optString("backdropUrl"),
+            categoryValue = optInt("categoryValue"),
+            season = optInt("season"),
+            episode = optInt("episode"),
+            positionMs = optLong("positionMs"),
+            durationMs = optLong("durationMs"),
+            lastWatchedAtMs = optLong("lastWatchedAtMs"),
+            completed = optBoolean("completed"),
+            profileId = localProfileKey,
+        )
     }
 
-    private suspend fun deleteSingleProgressItem(uid: String, profileId: String, key: String) {
-        val docId = toSafeDocId(key)
-        val path = "users/$uid/profiles/$profileId/progress/$docId"
-        try {
-            firestore.collection("users").document(uid)
-                .collection("profiles").document(profileId)
-                .collection("progress").document(docId)
-                .delete()
-                .await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.DELETE, path)
-        }
+    private fun JSONArray?.toStringList(): List<String> {
+        if (this == null) return emptyList()
+        return (0 until length()).mapNotNull { optString(it).takeIf { s -> s.isNotBlank() } }
     }
 
-    private suspend fun deleteCloudProgressForSubject(uid: String, profileId: String, subjectId: String) {
-        val path = "users/$uid/profiles/$profileId/progress"
-        try {
-            val col = firestore.collection("users").document(uid)
-                .collection("profiles").document(profileId)
-                .collection("progress")
-            val docs = col.whereEqualTo("subjectId", subjectId).get().await().documents
-            for (doc in docs) {
-                doc.reference.delete().await()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.DELETE, path)
-        }
+    private fun JSONArray?.forEachObject(block: (JSONObject) -> Unit) {
+        if (this == null) return
+        for (i in 0 until length()) optJSONObject(i)?.let(block)
     }
 
-    private suspend fun pushHiddenCategories(uid: String, profileId: String, hiddenTitles: List<String>) {
-        val path = "users/$uid/profiles/$profileId"
-        val sanitized = hiddenTitles
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && it.length <= 100 }
-            .distinctBy { HiddenCategoriesRepository.normalize(it) }
-            .take(HiddenCategoriesRepository.MAX_HIDDEN)
-        try {
-            firestore.collection("users").document(uid)
-                .collection("profiles").document(profileId)
-                .update(
-                    mapOf(
-                        "hiddenCategories" to sanitized,
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    )
-                )
-                .await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.UPDATE, path)
-        }
-    }
+    // ---------- helpers ----------
 
-    private suspend fun clearCloudProgressForProfile(uid: String, profileId: String) {
-        val path = "users/$uid/profiles/$profileId/progress"
-        try {
-            val col = firestore.collection("users").document(uid)
-                .collection("profiles").document(profileId)
-                .collection("progress")
-            val docs = col.get().await().documents
-            for (doc in docs) {
-                doc.reference.delete().await()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirestoreErrorHandler.logNonFatal(e, OperationType.DELETE, path)
-        }
-    }
-
-    private fun friendlyErrorMessage(e: Exception, fallback: String): String {
-        val msg = e.localizedMessage.orEmpty()
-        return when {
-            msg.contains("PERMISSION_DENIED", ignoreCase = true) ->
-                "Upload rejected by Firestore security rules. Please try again."
-            msg.contains("UNAVAILABLE", ignoreCase = true) ->
-                "Network unavailable. Check your connection and try again."
-            msg.isNotBlank() -> msg
-            else -> fallback
-        }
-    }
+    private fun friendlyErrorMessage(e: Exception, fallback: String): String =
+        e.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
 
     private fun sanitizeAvatarInput(raw: String): String {
         val trimmed = raw.trim()
@@ -1299,172 +877,5 @@ class AccountRepository @Inject constructor(
     private fun sha256Short(value: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
         return bytes.take(6).joinToString("") { "%02x".format(it) }
-    }
-
-    private fun DocumentSnapshot.toUserAccountSafe(): UserAccount = UserAccount(
-        id = id,
-        userId = getString("userId").orEmpty(),
-        displayName = getString("displayName").orEmpty(),
-        photoUrl = getString("photoUrl").orEmpty(),
-        activeProfileId = getString("activeProfileId").orEmpty(),
-        createdAt = getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
-        updatedAt = getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
-    )
-
-    private fun DocumentSnapshot.toWatchProfileSafe(): WatchProfile = WatchProfile(
-        id = id,
-        userId = getString("userId").orEmpty(),
-        name = getString("name").orEmpty(),
-        avatarData = getString("avatarData").orEmpty(),
-        accentColorHex = getString("accentColorHex").orEmpty().ifBlank { ProfileAccentColors.palette.first() },
-        hiddenCategories = (get("hiddenCategories") as? List<*>)
-            ?.filterIsInstance<String>()
-            .orEmpty(),
-        kidsProfile = getBoolean("kidsProfile") ?: false,
-        createdAt = getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
-        updatedAt = getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
-    )
-
-    private fun DocumentSnapshot.toCloudLibrarySafe(): CloudLibraryItem = CloudLibraryItem(
-        id = id,
-        userId = getString("userId").orEmpty(),
-        profileId = getString("profileId").orEmpty(),
-        subjectId = getString("subjectId").orEmpty(),
-        detailPath = getString("detailPath").orEmpty(),
-        title = getString("title").orEmpty(),
-        posterUrl = getString("posterUrl").orEmpty(),
-        backdropUrl = getString("backdropUrl").orEmpty(),
-        releaseYear = getString("releaseYear").orEmpty(),
-        rating = getString("rating").orEmpty(),
-        categoryValue = (getLong("categoryValue") ?: 0L).toInt(),
-        genresCsv = getString("genresCsv").orEmpty(),
-        inWatchlist = getBoolean("inWatchlist") ?: false,
-        favorite = getBoolean("favorite") ?: false,
-        addedAtMs = getLong("addedAtMs") ?: 0L,
-        createdAt = getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
-        updatedAt = getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
-    )
-
-    private fun DocumentSnapshot.toCloudProgressSafe(): CloudWatchProgress = CloudWatchProgress(
-        id = id,
-        userId = getString("userId").orEmpty(),
-        profileId = getString("profileId").orEmpty(),
-        progressKey = getString("progressKey").orEmpty(),
-        subjectId = getString("subjectId").orEmpty(),
-        detailPath = getString("detailPath").orEmpty(),
-        title = getString("title").orEmpty(),
-        posterUrl = getString("posterUrl").orEmpty(),
-        backdropUrl = getString("backdropUrl").orEmpty(),
-        categoryValue = (getLong("categoryValue") ?: 0L).toInt(),
-        season = (getLong("season") ?: 0L).toInt(),
-        episode = (getLong("episode") ?: 0L).toInt(),
-        positionMs = getLong("positionMs") ?: 0L,
-        durationMs = getLong("durationMs") ?: 0L,
-        lastWatchedAtMs = getLong("lastWatchedAtMs") ?: 0L,
-        completed = getBoolean("completed") ?: false,
-        createdAt = getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
-        updatedAt = getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
-    )
-}
-
-private tailrec fun Context?.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
-internal class AccountVerificationMismatchException(message: String) : IllegalStateException(message)
-
-internal class RecentLoginRequiredException(cause: Throwable? = null) :
-    IllegalStateException("Recent Google sign-in verification required.", cause)
-
-internal interface AccountDeletionGateway {
-    val currentUid: String?
-    val currentEmail: String?
-    val lastSignInTimestampMs: Long?
-
-    fun hasActivity(): Boolean
-    suspend fun reauthenticateWithGoogle()
-    fun detachRealtimeListeners()
-    suspend fun deleteCloudDataAndCollectProfileIds(uid: String): List<String>
-    suspend fun clearLocalPartitions(profileKeys: List<String>)
-    suspend fun deleteAuthUser()
-    suspend fun clearSessionAndSignOut()
-    fun restoreListenersIfSignedIn()
-}
-
-internal object AccountDeletionCoordinator {
-    fun needsRecentSignInReauth(
-        lastSignInTimestampMs: Long?,
-        nowMs: Long = System.currentTimeMillis(),
-    ): Boolean {
-        if (lastSignInTimestampMs == null || lastSignInTimestampMs <= 0L) return true
-        val elapsedMs = nowMs - lastSignInTimestampMs
-        return elapsedMs < 0L || elapsedMs >= AccountRepository.RECENT_AUTH_WINDOW_MS
-    }
-
-    fun collectProfileKeysToClean(
-        uid: String,
-        remoteProfileIds: List<String>,
-        cachedProfileIds: List<String>,
-        activeProfileId: String,
-    ): List<String> {
-        if (uid.isBlank() || !AccountRepository.SAFE_ID_REGEX.matches(uid)) return emptyList()
-        val ids = LinkedHashSet<String>()
-        remoteProfileIds.forEach { if (it.isNotBlank()) ids.add(it) }
-        cachedProfileIds.forEach { if (it.isNotBlank()) ids.add(it) }
-        if (activeProfileId.isNotBlank()) ids.add(activeProfileId)
-        ids.add("main")
-        return ids.map { ActiveProfileStore.cloudKey(uid, it) }
-    }
-
-    suspend fun execute(
-        gateway: AccountDeletionGateway,
-        cachedProfileIds: List<String>,
-        activeProfileId: String,
-        nowMs: Long = System.currentTimeMillis(),
-    ): Result<Unit> {
-        val uid = gateway.currentUid?.trim().orEmpty()
-        if (uid.isBlank() || !AccountRepository.SAFE_ID_REGEX.matches(uid)) {
-            return Result.failure(IllegalStateException("Not signed in."))
-        }
-        if (!gateway.hasActivity()) {
-            return Result.failure(IllegalStateException("Unable to verify your Google account from this screen."))
-        }
-
-        return try {
-            if (needsRecentSignInReauth(gateway.lastSignInTimestampMs, nowMs)) {
-                gateway.reauthenticateWithGoogle()
-            }
-
-            gateway.detachRealtimeListeners()
-            val remoteProfileIds = gateway.deleteCloudDataAndCollectProfileIds(uid)
-            val profileKeys = collectProfileKeysToClean(
-                uid = uid,
-                remoteProfileIds = remoteProfileIds,
-                cachedProfileIds = cachedProfileIds,
-                activeProfileId = activeProfileId,
-            )
-            gateway.clearLocalPartitions(profileKeys)
-
-            try {
-                gateway.deleteAuthUser()
-            } catch (_: RecentLoginRequiredException) {
-                gateway.reauthenticateWithGoogle()
-                gateway.deleteAuthUser()
-            } catch (_: FirebaseAuthRecentLoginRequiredException) {
-                gateway.reauthenticateWithGoogle()
-                gateway.deleteAuthUser()
-            }
-
-            gateway.clearSessionAndSignOut()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            gateway.restoreListenersIfSignedIn()
-            throw e
-        } catch (e: Exception) {
-            gateway.restoreListenersIfSignedIn()
-            Result.failure(e)
-        }
     }
 }

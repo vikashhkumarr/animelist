@@ -873,9 +873,14 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun signInWithGoogle(activityContext: Context) = viewModelScope.launch {
-        accountRepository.signInWithGoogle(activityContext)
+    fun signInWithEmail(email: String, password: String) = viewModelScope.launch {
+        accountRepository.signInWithEmail(email, password)
     }
+
+    fun registerWithEmail(email: String, password: String, displayName: String) =
+        viewModelScope.launch {
+            accountRepository.registerWithEmail(email, password, displayName)
+        }
 
     fun connectTrakt(activityContext: Context) {
         traktAuthRepository.startSignIn(activityContext)

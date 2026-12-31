@@ -559,12 +559,15 @@ fun SettingsScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
                         AccountSection(
                             session = accountSession,
-                            onSignInClick = { viewModel.signInWithGoogle(context) },
+                            onLoginClick = { email, password -> viewModel.signInWithEmail(email, password) },
+                            onRegisterClick = { email, password, name ->
+                                viewModel.registerWithEmail(email, password, name)
+                            },
                             onSignOutClick = { viewModel.signOut(context) },
                             onDeleteAccount = { onResult ->
                                 viewModel.deleteAccount(context) { result ->
                                     if (result.isSuccess) {
-                                        statusBanner = "Google account and cloud data deleted"
+                                        statusBanner = "Animelist account and synced data deleted"
                                     }
                                     onResult(result)
                                 }

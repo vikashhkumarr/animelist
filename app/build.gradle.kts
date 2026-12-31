@@ -5,7 +5,6 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
     alias(libs.plugins.hilt.android)
-    // alias(libs.plugins.google.services) // DISABLED for proof build: no google-services.json (Vikas ka apna Firebase baad me). Login/sync off.
 }
 
 android {
@@ -16,8 +15,8 @@ android {
         applicationId = "com.vikash.animelist"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -31,6 +30,7 @@ android {
         val aniListEnvClientId = System.getenv("ANILIST_CLIENT_ID")?.trim().orEmpty()
         buildConfigField("String", "ANILIST_CLIENT_ID", "\"${aniListEnvClientId.replace("\"", "\\\"")}\"")
         buildConfigField("boolean", "IS_TV_BUILD", "false")
+
     }
 
     flavorDimensions += "device"
@@ -177,12 +177,6 @@ dependencies {
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.media3.ffmpeg.decoder)
 
-    implementation(platform(libs.firebase.bom))
-    implementation(libs.firebase.auth)
-    implementation(libs.firebase.firestore)
-    implementation(libs.androidx.credentials)
-    implementation(libs.androidx.credentials.play.services)
-    implementation(libs.googleid)
 
     implementation(libs.zxing.core)
     implementation(libs.haze)

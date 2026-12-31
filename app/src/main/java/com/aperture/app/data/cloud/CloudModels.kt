@@ -1,41 +1,34 @@
 package com.aperture.app.data.cloud
 
 import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
 
 @Keep
-@IgnoreExtraProperties
 data class UserAccount(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val displayName: String = "",
     val photoUrl: String = "",
     val activeProfileId: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
 @Keep
-@IgnoreExtraProperties
 data class WatchProfile(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val name: String = "",
     val avatarData: String = "",
     val accentColorHex: String = "#E5E7EB",
     val hiddenCategories: List<String> = emptyList(),
     val kidsProfile: Boolean = false,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
 @Keep
-@IgnoreExtraProperties
 data class CloudLibraryItem(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val profileId: String = "",
     val subjectId: String = "",
@@ -50,14 +43,13 @@ data class CloudLibraryItem(
     val inWatchlist: Boolean = false,
     val favorite: Boolean = false,
     val addedAtMs: Long = 0L,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
 @Keep
-@IgnoreExtraProperties
 data class CloudWatchProgress(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val profileId: String = "",
     val progressKey: String = "",
@@ -73,8 +65,8 @@ data class CloudWatchProgress(
     val durationMs: Long = 0L,
     val lastWatchedAtMs: Long = 0L,
     val completed: Boolean = false,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
 )
 
 object ProfileAccentColors {

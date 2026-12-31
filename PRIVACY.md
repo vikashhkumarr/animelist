@@ -6,7 +6,7 @@ Animelist (`com.vikash.animelist`) is an open-source (**GPL-3.0**) Android and A
 
 > **Trakt Notice:** Animelist uses Trakt but is not endorsed or certified by Trakt.
 
-Animelist is maintained by Vikas Kumar and is open source under the GPL-3.0 license. **Google Sign-In / cloud sync is currently off** in Animelist builds (no Firebase project configured yet); section 3 describes how it will work if enabled in a future build.
+Animelist is maintained by Vikas Kumar and is open source under the GPL-3.0 license. **Animelist account sign-in (email + password) and cloud sync** run on the maintainer's Cloudflare backend; section 3 describes how it works. The app also works fully without an account.
 
 ---
 
@@ -30,13 +30,13 @@ By default, all of your data stays strictly on your device using Android **Room*
 
 ---
 
-## 3. Optional Google Sign-In & Cloud Sync
+## 3. Optional Animelist Account & Cloud Sync
 
 If you choose to sign in with Google (via Android **Credential Manager**):
 
-- Animelist syncs up to **6 watch profiles** (including optional Kids Profiles) and your library/watch progress data to **Firebase Firestore** under **owner-only security rules** (only the authenticated account owner can read or write its data).
+- Animelist syncs up to **6 watch profiles** (including optional Kids Profiles) and your library/watch progress data to the maintainer's **Cloudflare** backend, where each account can only read or write its own data. Passwords are stored only as salted hashes.
 - Profile avatars picked from your device are handled locally through Android's Photo Picker.
-- **Deletion:** You can delete individual profiles or delete your Google/Animelist cloud account and its associated Firestore data directly from inside **Settings → Accounts & sync**.
+- **Deletion:** You can delete individual profiles or delete your Animelist account and its associated synced data directly from inside **Settings → Accounts & sync**.
 
 ---
 

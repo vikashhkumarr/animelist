@@ -54,6 +54,8 @@ import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -84,7 +86,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -108,7 +114,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun AccountSection(
     session: AccountSessionState,
-    onSignInClick: () -> Unit,
+    onLoginClick: (email: String, password: String) -> Unit,
+    onRegisterClick: (email: String, password: String, displayName: String) -> Unit,
     onSignOutClick: () -> Unit,
     onSyncNow: () -> Unit,
     onSelectProfile: (String) -> Unit,
@@ -160,7 +167,8 @@ fun AccountSection(
                     busy = session.busy,
                     errorMessage = session.errorMessage,
                     statusMessage = session.statusMessage,
-                    onSignInClick = onSignInClick,
+                    onLoginClick = onLoginClick,
+                    onRegisterClick = onRegisterClick,
                 )
             } else {
                 // Minimal signed-in card: only status ("Signed in"), current profile photo & name
@@ -201,20 +209,20 @@ fun AccountSection(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteForever,
-                            contentDescription = "Delete Google Account",
+                            contentDescription = "Delete Animelist Account",
                             tint = ApertureColors.ErrorRed,
                             modifier = Modifier.size(20.dp),
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Delete Google Account",
+                            text = "Delete Animelist Account",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = ApertureColors.ErrorRed,
                         )
                         Text(
-                            text = "Permanently remove your cloud profiles, synced library & Google link",
+                            text = "Permanently remove your profiles, synced library & account",
                             style = MaterialTheme.typography.bodySmall,
                             color = ApertureColors.TextTertiary,
                         )
@@ -251,7 +259,7 @@ fun AccountSection(
 
     if (showDeleteAccountDialog && session.signedIn) {
         DeleteAccountConfirmDialog(
-            accountLabel = session.email.ifBlank { session.displayName.ifBlank { "Google Account" } },
+            accountLabel = session.email.ifBlank { session.displayName.ifBlank { "Animelist Account" } },
             profileCount = session.profiles.size,
             deleting = deletingAccount || session.busy,
             errorMessage = deleteAccountError,
@@ -798,7 +806,7 @@ private fun AnimatedProfileMenuDialog(
                                     )
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = "Delete Google Account",
+                                        text = "Delete Animelist Account",
                                         color = ApertureColors.ErrorRed,
                                         fontWeight = FontWeight.Medium,
                                     )
@@ -825,8 +833,16 @@ private fun SignedOutAccountCard(
     busy: Boolean,
     errorMessage: String?,
     statusMessage: String?,
-    onSignInClick: () -> Unit,
+    onLoginClick: (email: String, password: String) -> Unit,
+    onRegisterClick: (email: String, password: String, displayName: String) -> Unit,
 ) {
+    var registerMode by remember { mutableStateOf(false) }
+    var displayName by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -854,7 +870,7 @@ private fun SignedOutAccountCard(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Back Up Your Library",
+                    text = if (registerMode) "Create Animelist Account" else "Back Up Your Library",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = ApertureColors.TextPrimary,
@@ -867,9 +883,56 @@ private fun SignedOutAccountCard(
             }
         }
 
-        if (!errorMessage.isNullOrBlank()) {
+        if (registerMode) {
+            OutlinedTextField(
+                value = displayName,
+                onValueChange = { displayName = it },
+                label = { Text("Your name") },
+                singleLine = true,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().testTag("register_name_field"),
+            )
+        }
+        OutlinedTextField(
+            value = email,
+            onValueChange = { email = it },
+            label = { Text("Email") },
+            singleLine = true,
+            enabled = !busy,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            modifier = Modifier.fillMaxWidth().testTag("login_email_field"),
+        )
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = { Text("Password") },
+            singleLine = true,
+            enabled = !busy,
+            visualTransformation = if (showPassword) {
+                VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            trailingIcon = {
+                IconButton(onClick = { showPassword = !showPassword }) {
+                    Icon(
+                        imageVector = if (showPassword) {
+                            Icons.Rounded.VisibilityOff
+                        } else {
+                            Icons.Rounded.Visibility
+                        },
+                        contentDescription = if (showPassword) "Hide password" else "Show password",
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth().testTag("login_password_field"),
+        )
+
+        val shownError = localError ?: errorMessage
+        if (!shownError.isNullOrBlank()) {
             Text(
-                text = errorMessage,
+                text = shownError,
                 style = MaterialTheme.typography.bodySmall,
                 color = ApertureColors.ErrorRed,
             )
@@ -882,7 +945,25 @@ private fun SignedOutAccountCard(
         }
 
         Button(
-            onClick = onSignInClick,
+            onClick = {
+                val cleanEmail = email.trim()
+                localError = when {
+                    !cleanEmail.contains("@") || !cleanEmail.contains(".") ->
+                        "Enter a valid email address."
+                    password.length < 8 ->
+                        "Password must be at least 8 characters."
+                    registerMode && displayName.isBlank() ->
+                        "Enter your name."
+                    else -> null
+                }
+                if (localError == null) {
+                    if (registerMode) {
+                        onRegisterClick(cleanEmail, password, displayName.trim())
+                    } else {
+                        onLoginClick(cleanEmail, password)
+                    }
+                }
+            },
             enabled = !busy,
             colors = ButtonDefaults.buttonColors(
                 containerColor = ApertureColors.AccentWhite,
@@ -893,7 +974,7 @@ private fun SignedOutAccountCard(
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 48.dp)
                 .apertureFocusRing(shape = RoundedCornerShape(14.dp))
-                .testTag("google_sign_in_button"),
+                .testTag("email_sign_in_button"),
         ) {
             if (busy) {
                 ApertureLoadingIndicator(
@@ -902,10 +983,33 @@ private fun SignedOutAccountCard(
                     strokeWidth = 2.dp,
                 )
                 Spacer(Modifier.width(10.dp))
-                Text("Signing in...", fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (registerMode) "Creating account..." else "Signing in...",
+                    fontWeight = FontWeight.SemiBold,
+                )
             } else {
-                Text("Continue with Google", fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (registerMode) "Create Account" else "Sign In",
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
+        }
+
+        TextButton(
+            onClick = {
+                registerMode = !registerMode
+                localError = null
+            },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                if (registerMode) {
+                    "Already have an account? Sign in"
+                } else {
+                    "New to Animelist? Create account"
+                },
+            )
         }
 
         Text(
@@ -1217,7 +1321,7 @@ private fun DeleteAccountConfirmDialog(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteForever,
-                    contentDescription = "Delete Google Account",
+                    contentDescription = "Delete Animelist Account",
                     tint = ApertureColors.ErrorRed,
                     modifier = Modifier.size(26.dp),
                 )
@@ -1225,7 +1329,7 @@ private fun DeleteAccountConfirmDialog(
         },
         title = {
             Text(
-                text = "Delete Google Account?",
+                text = "Delete Animelist Account?",
                 color = ApertureColors.TextPrimary,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
@@ -1243,8 +1347,8 @@ private fun DeleteAccountConfirmDialog(
                 )
                 Text(
                     text = "• Removes $profileCount cloud watch profile(s), watchlists, favorites, watch progress, and hidden categories.\n" +
-                        "• Deletes your synced account from Firebase and disconnects Google Sign-In.\n" +
-                        "• Google may ask you to verify your sign-in before deletion.\n" +
+                        "• Deletes your Animelist account and all synced data from the server.\n" +
+                        "• This cannot be undone.\n" +
                         "• Local-only addons and device settings stay on this device.",
                     style = MaterialTheme.typography.bodySmall,
                     color = ApertureColors.TextSecondary,
