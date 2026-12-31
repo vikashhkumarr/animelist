@@ -6,7 +6,7 @@ Animelist (`com.vikash.animelist`) is an open-source (**GPL-3.0**) Android and A
 
 > **Trakt Notice:** Animelist uses Trakt but is not endorsed or certified by Trakt.
 
-Animelist is maintained by Vikas Kumar and is based on Aperture by Ayush Ranjan, used under the GPL-3.0 license. **Google Sign-In / cloud sync is currently off** in Animelist builds (no Firebase project configured yet); section 3 describes how it will work if enabled in a future build.
+Animelist is maintained by Vikas Kumar and is open source under the GPL-3.0 license. **Google Sign-In / cloud sync is currently off** in Animelist builds (no Firebase project configured yet); section 3 describes how it will work if enabled in a future build.
 
 ---
 
@@ -45,7 +45,7 @@ If you choose to sign in with Google (via Android **Credential Manager**):
 Connecting any tracker is completely optional and controlled by you under **Settings → Accounts & sync**. All three integrations communicate directly between your device and the tracker's official HTTPS API — Animelist does not operate a proxy server that stores your tracker credentials.
 
 ### Trakt.tv
-- **Authentication:** Uses **OAuth 2.0 PKCE** (`https://ayush9942.github.io/aperture-auth/trakt/callback.html` bouncing into `aperture://trakt/callback`) with **no embedded client secret**.
+- **Authentication:** Uses **OAuth 2.0 PKCE** (via an HTTPS callback page bouncing back into the app) with **no embedded client secret**.
 - **Data accessed & synced:** When connected, Animelist displays your Trakt profile (`username`), loads your personal lists/history (Watch History, Currently Watching, Watch Later/Watchlist, Favorites/Liked, Collection, Rated, Recommendations, and Custom Lists), and syncs your watch history, watchlist, and favorites when you use those features or tap **Sync Now** / **Sync everything to all apps**.
 - **Caching & fair use:** Responses and artwork are cached locally (home feed cached in memory; images cached by Coil) to minimize repeated requests, and HTTP `429 Retry-After` rate-limit headers are respected.
 - **Attribution:** *Animelist uses Trakt but is not endorsed or certified by Trakt.*
@@ -55,7 +55,7 @@ Connecting any tracker is completely optional and controlled by you under **Sett
 - **Data accessed & synced:** Displays your SIMKL username, loads your personal lists (Watching, Plan to Watch, Recently Watched, On Hold, Dropped) and trending/best discovery rows, and syncs watchlist, watching/completed states, and watch history when enabled.
 
 ### MDBList
-- **Authentication:** Uses **OAuth 2.0 PKCE** (`https://ayush9942.github.io/aperture-auth/mdblist/callback.html` bouncing into `aperture://mdblist/callback`), **TV Device Code** login, or an optional user-provided **API key**, with no embedded client secret.
+- **Authentication:** Uses **OAuth 2.0 PKCE** (via an HTTPS callback page bouncing back into the app), **TV Device Code** login, or an optional user-provided **API key**, with no embedded client secret.
 - **Data accessed & synced:** Displays your MDBList username, loads your Watchlist, Watch History, Collection, Rated items, User/Liked/Top Lists, and syncs watchlist, collection, and watch history when enabled.
 
 ### Token Storage & Disconnection

@@ -1,6 +1,6 @@
-# Contributing to Aperture
+# Contributing to Animelist
 
-Thank you for your interest in contributing to **Aperture**! This guide covers everything you need to build the project locally, follow project conventions, and submit clean pull requests.
+Thank you for your interest in contributing to **Animelist**! This guide covers everything you need to build the project locally, follow project conventions, and submit clean pull requests.
 
 Please also read and follow our [Code of Conduct](CODE_OF_CONDUCT.md) in all issues, pull requests, and discussions.
 
@@ -21,7 +21,7 @@ Please also read and follow our [Code of Conduct](CODE_OF_CONDUCT.md) in all iss
 
 ## Project Architecture
 
-Aperture follows a clean **MVVM** architecture written entirely in **Kotlin** with **Jetpack Compose** across phones, tablets, foldables, and **Android TV / Google TV**:
+Animelist follows a clean **MVVM** architecture written entirely in **Kotlin** with **Jetpack Compose** across phones, tablets, foldables, and **Android TV / Google TV**:
 
 - **UI Layer:** Jetpack Compose (`BOM 2025.05.00`), Material Design 3 Expressive / Glass / Classic themes, Navigation Compose, adaptive layouts (`NavigationBar` on mobile, `NavigationRail` + `apertureFocusRing` on Android TV).
 - **Media Playback:** AndroidX Media3 (`ExoPlayer 1.6.1` — HLS, DASH, SmoothStreaming, progressive streams, Picture-in-Picture with `RemoteAction`s, `OkHttpDataSource`).

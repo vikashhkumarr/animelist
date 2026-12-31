@@ -1,6 +1,6 @@
-# AGENT.md — Aperture Project Guide
+# AGENT.md — Animelist Project Guide
 
-This document describes the architecture, file layout, data flow, Firebase integration, native extension runtime, and build conventions for **Aperture** (Android & Android TV Media Platform, `v2.1.2` / `versionCode = 14`) so future contributors and AI agents can make safe, consistent changes.
+This document describes the architecture, file layout, data flow, Firebase integration, native extension runtime, and build conventions for **Animelist** (Android & Android TV Media Platform, maintained by Vikas Kumar) so future contributors and AI agents can make safe, consistent changes.
 
 ---
 

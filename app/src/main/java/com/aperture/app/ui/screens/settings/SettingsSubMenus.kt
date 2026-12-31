@@ -1825,7 +1825,7 @@ internal fun AboutDeveloperSubMenu(
                 }
 
                 Text(
-                    text = "Based on Aperture by Ayush Ranjan (GPL-3.0)",
+                    text = "Open source under GPL-3.0",
                     style = MaterialTheme.typography.bodySmall,
                     color = ApertureColors.TextTertiary,
                 )

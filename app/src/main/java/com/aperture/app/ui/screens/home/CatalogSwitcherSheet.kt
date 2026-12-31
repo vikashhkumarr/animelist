@@ -1135,7 +1135,7 @@ internal fun HomeQuickAddAddonSheet(
                     color = ApertureColors.TextPrimary,
                 )
                 Text(
-                    text = "Stremio, Nuvio, CloudStream, Zangetsu, Aperture, or M3U playlists",
+                    text = "Stremio, Nuvio, CloudStream, Zangetsu, Animelist, or M3U playlists",
                     style = MaterialTheme.typography.bodySmall,
                     color = ApertureColors.TextSecondary,
                 )

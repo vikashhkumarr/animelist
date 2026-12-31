@@ -192,7 +192,7 @@ private fun CompanionBridgeStatusCard(
     val st = status
     val headline = when {
         st == null -> "Checking Aperture Extension bridge…"
-        !st.installed -> "Aperture Extension bridge not installed"
+        !st.installed -> "Extension bridge not installed"
         !st.compatible -> "Aperture Extension needs update (protocol v${st.protocolVersion})"
         else -> "Aperture Extension connected · v${st.versionName}"
     }

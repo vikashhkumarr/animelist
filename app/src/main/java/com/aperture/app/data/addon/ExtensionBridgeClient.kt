@@ -104,7 +104,7 @@ object ExtensionBridgeContract {
         }
         return AddonManifest(
             id = BRIDGE_ADDON_ID,
-            name = "Aperture Extension Bridge",
+            name = "Animelist Extension Bridge",
             version = "2.0.0",
             description = "Installed companion extensions executed inside Aperture Extension.",
             type = "manga",

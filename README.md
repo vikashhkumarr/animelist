@@ -2,26 +2,13 @@
   <h1>Animelist</h1>
   <sub>An open-source media hub for Android phones, tablets, and Android TV.</sub>
   <br />
-  <sub>Maintained by <b>Vikas Kumar</b>. Based on Aperture by Ayush Ranjan, used under the GPL-3.0 license (see <a href="LICENSE">LICENSE</a>).</sub>
+  <sub>Maintained by <b>Vikas Kumar</b>. Open source under the GPL-3.0 license (see <a href="LICENSE">LICENSE</a>).</sub>
   <p>
-    <a href="https://github.com/vikashhkumarr/animelist/releases/latest">
-      <img src="https://shieldcn.dev/github/release/vikashhkumarr/animelist.svg?mode=dark&radius=8&font=geist&split=true&height=28&fontSize=13&labelColor=0d1117&labelTextColor=9ca3af&color=1c2128&valueColor=22d3ee&logoColor=22d3ee" alt="Latest Release" />
-    </a>
-    <a href="https://github.com/vikashhkumarr/animelist/releases">
-      <img src="https://shieldcn.dev/github/downloads/vikashhkumarr/animelist.svg?mode=dark&radius=8&font=geist&split=true&height=28&fontSize=13&labelColor=0d1117&labelTextColor=9ca3af&color=1c2128&valueColor=34d399&logoColor=34d399" alt="Total Downloads" />
-    </a>
-    <a href="https://github.com/vikashhkumarr/animelist/stargazers">
-      <img src="https://shieldcn.dev/github/stars/vikashhkumarr/animelist.svg?mode=dark&radius=8&font=geist&split=true&height=28&fontSize=13&labelColor=0d1117&labelTextColor=9ca3af&color=1c2128&valueColor=fbbf24&logoColor=fbbf24" alt="Stars" />
-    </a>
     <a href="#download">
       <img src="https://shieldcn.dev/badge/Android-8.0%2B%20%7C%20TV-1c2128.svg?mode=dark&radius=8&font=geist&split=true&height=28&fontSize=13&labelColor=0d1117&labelTextColor=9ca3af&color=1c2128&valueColor=e5e7eb&logo=android&logoColor=34d399" alt="Android 8.0+ and TV" />
     </a>
   </p>
-  <p>
-    <a href="https://github.com/vikashhkumarr/animelist/releases/latest">
-      <img src="https://shieldcn.dev/badge/Download%20APK-Latest%20Release-059669.svg?mode=dark&radius=8&font=geist&split=true&height=30&fontSize=13&labelColor=0d1117&labelTextColor=f3f4f6&color=059669&valueColor=0d1117&logo=android&logoColor=10b981" alt="Download Latest APK" />
-    </a>
-  </p>
+  <p><sub>APK release coming soon — build from source below.</sub></p>
 </div>
 
 <p align="center">
@@ -54,23 +41,6 @@
   </picture>
 </p>
 
-### Screenshots
-
-<p align="center">
-  <img src="assets/readme/screenshots_main.png" width="100%" alt="Home & Hero Carousel, Trending & New Releases, and Catalog & Anime Rows" />
-</p>
-
-<p align="center">
-  <img src="assets/readme/screenshots_tv.png" width="100%" alt="Android TV & Google TV Home Showcase" />
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/divider-dark.svg" />
-    <img src="assets/readme/divider-light.svg" alt="" width="100%" />
-  </picture>
-</p>
-
 ### Sync &amp; Tracker Integrations
 
 All three tracker integrations are grouped under **Settings → Accounts &amp; sync** alongside your optional Animelist (Google) account. Connecting an account automatically syncs your **Watch History**, **Now Watching**, **Watch Later**, **Liked / Favorites**, and **Lists** — and **Sync everything to all apps** transfers your full merged on-device library across every connected service.
@@ -92,7 +62,7 @@ All three tracker integrations are grouped under **Settings → Accounts &amp; s
 
 ### Download
 
-APK builds are published on [GitHub Releases](https://github.com/vikashhkumarr/animelist/releases) (Android 8.0+, Tablet, and Android TV builds). If no release is listed yet, build from source below.
+APK release coming soon. Until the first release is published, build from source below (Android 8.0+, Tablet, and Android TV).
 
 Animelist does not host any copyrighted media. Streams and reading sources come from addons you choose to install and enable.
 
@@ -165,9 +135,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENT.md](AGENT.md) for architecture
 </p>
 
 <div align="center">
-  <img src="app/src/main/res/drawable/ic_aperture_logo.png" alt="Animelist" width="56" height="56" />
-  <br />
-  <br />
   <a href="https://github.com/vikashhkumarr">
     <img src="https://shieldcn.dev/badge/GitHub-Profile-1c2128.svg?mode=dark&radius=8&font=geist&split=true&height=28&fontSize=12&labelColor=0d1117&labelTextColor=9ca3af&color=1c2128&valueColor=f3f4f6&logo=github&logoColor=f3f4f6" alt="GitHub Profile" />
   </a>
@@ -177,7 +144,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENT.md](AGENT.md) for architecture
   </a>
   <br />
   <br />
-  <sub>Animelist is maintained by Vikas Kumar and is based on Aperture by Ayush Ranjan (GPL-3.0).</sub>
+  <sub>Animelist is maintained by Vikas Kumar. Open source under GPL-3.0.</sub>
   <br />
   <br />
   <sub>

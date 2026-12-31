@@ -41,7 +41,7 @@ enum class AddonEcosystem(
     ),
     APERTURE(
         key = "aperture",
-        displayName = "Aperture",
+        displayName = "Animelist",
         summary = "Native REST catalog & direct/embed JSON addons",
     ),
     OTHERS(
@@ -533,7 +533,7 @@ object AddonHubConfig {
     const val ANIPM_ADDON_ID = "pm.ani.official"
     const val ANIPM_ADDON_NAME = "Ani.pm"
     const val MOVIEBOX_ADDON_ID = "ph.moviebox.aperture"
-    const val MOVIEBOX_DISPLAY_NAME = "MovieBox Aperture"
+    const val MOVIEBOX_DISPLAY_NAME = "MovieBox"
     const val MOVIEBOX_REDESIGN_DISPLAY_NAME = "MovieBox Redesign"
     const val ANILIST_ANIME_CATALOG_ID = "anilist_anime"
     const val ANILIST_MANGA_CATALOG_ID = "anilist_manga"
