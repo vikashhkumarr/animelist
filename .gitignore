@@ -1,0 +1,26 @@
+*.iml
+.gradle
+/local.properties
+/.idea/
+.DS_Store
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+*.jks
+*.keystore
+!gradle/wrapper/gradle-wrapper.jar
+/local_assets/
+/public/assets/aistudio/
+/.aistudio/
+/.build-outputs/
+/.kotlin/
+*-debug.log
+__pycache__/
+*.pyc
+
+
+# Animelist: never commit APKs or local Firebase config
+*.apk
+/app/google-services.json

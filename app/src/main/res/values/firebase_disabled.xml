@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Proof build: google-services plugin disabled (no google-services.json).
+     Empty value = Google Sign-In configuration missing; AccountRepository
+     treats blank as missing and fails gracefully. Not a fake config. -->
+<resources>
+    <string name="default_web_client_id" translatable="false"></string>
+</resources>
